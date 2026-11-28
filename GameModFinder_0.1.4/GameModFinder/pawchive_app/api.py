@@ -315,7 +315,7 @@ class PawchiveClient:
         )
         fields = (
             "id,user,service,title,shared_file,added,published,edited,"
-            "file,attachments,tags,content,files,inline"
+            "file,attachments,tags,content"
         )
         common = {key: value for key, value in (("q", query), ("tag", tag)) if value is not None}
         candidates = [
