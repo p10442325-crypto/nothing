@@ -4,7 +4,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, local
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
@@ -13,6 +13,7 @@ from .models import Creator, Post
 
 DEFAULT_API = "https://pawchive.pw/api/v1"
 APP_USER_AGENT = "PawchiveModFinder/1.0 (+https://github.com/p10442325-crypto/nothing)"
+MAX_CREATOR_POST_PAGES = 120
 
 
 class PawchiveError(RuntimeError):
@@ -333,83 +334,154 @@ class PawchiveClient:
     def _fetch_creator_posts_page(
         self, service: str, creator_id: str, offset: int = 0,
         query: str | None = None, tag: str | None = None,
+        known_post_keys: set[str] | None = None,
     ) -> tuple[list[Post], int]:
         if offset < 0 or offset % 50:
             raise ValueError("Pawchive offset은 0 이상의 50 단위여야 합니다.")
 
+        known = known_post_keys or set()
         errors: list[str] = []
-        payload_items: list[dict[str, Any]] | None = None
-        raw_count = 0
+        empty_fallback: tuple[list[Post], int, int] | None = None
+        repeated_fallback: tuple[list[Post], int, int] | None = None
+
+        # A route can return HTTP 200 with a list but silently ignore the
+        # offset. Do not accept a page containing only IDs already loaded.
+        # Try the remaining compatible routes before deciding it is repeated.
         for url in self._creator_posts_endpoints(service, creator_id, offset, query, tag):
             try:
                 payload = self._get_json(url)
                 payload_items, raw_count = self._list_payload_with_count(
                     payload, "크리에이터 게시물 목록"
                 )
-                break
             except PawchiveError as exc:
-                # A rate limit is global; trying several aliases would only
-                # increase traffic. Route/shape errors should try the next alias.
                 if "429" in str(exc):
                     raise
                 errors.append(f"{url}: {exc}")
+                continue
 
-        if payload_items is None:
-            detail = " | ".join(errors[-5:])
-            raise PawchiveError(
-                "크리에이터 게시물 목록을 가져오지 못했습니다. "
-                f"지원하는 API 경로를 모두 시도했습니다. {detail}"
-            )
+            creator = Creator(service=service, creator_id=creator_id)
+            parsed: list[Post] = []
+            parse_failures = 0
+            for item in payload_items:
+                try:
+                    parsed.append(Post.from_api(item, creator))
+                except ValueError:
+                    parse_failures += 1
 
-        creator = Creator(service=service, creator_id=creator_id)
-        result: list[Post] = []
-        parse_failures = 0
-        for item in payload_items:
-            try:
-                result.append(Post.from_api(item, creator))
-            except ValueError:
-                parse_failures += 1
+            if raw_count == 0:
+                if empty_fallback is None:
+                    empty_fallback = ([], 0, parse_failures)
+                # An empty 200 response can come from an outdated alias.
+                # Try the other routes in case one of them is still live.
+                continue
 
-        self.last_creator_raw_count = raw_count
-        self.last_creator_parse_failures = parse_failures
-        return result, raw_count
+            if not parsed:
+                errors.append(
+                    f"{url}: 원본 {raw_count}개 중 파싱 가능한 게시물이 없습니다."
+                )
+                continue
+
+            has_new_posts = any(post.key not in known for post in parsed)
+            if offset > 0 and known and not has_new_posts:
+                repeated_fallback = (parsed, raw_count, parse_failures)
+                errors.append(f"{url}: 이전 페이지와 동일한 게시물 묶음이 반환됐습니다.")
+                continue
+
+            self.last_creator_raw_count = raw_count
+            self.last_creator_parse_failures = parse_failures
+            return parsed, raw_count
+
+        # No endpoint produced a new page. Return the duplicate page so the
+        # caller can identify the lack of progress and stop without looping.
+        if repeated_fallback is not None:
+            posts, raw_count, parse_failures = repeated_fallback
+            self.last_creator_raw_count = raw_count
+            self.last_creator_parse_failures = parse_failures
+            return posts, raw_count
+
+        if empty_fallback is not None:
+            _posts, raw_count, parse_failures = empty_fallback
+            self.last_creator_raw_count = raw_count
+            self.last_creator_parse_failures = parse_failures
+            return [], raw_count
+
+        detail = " | ".join(errors[-5:])
+        raise PawchiveError(
+            "크리에이터 게시물 목록을 가져오지 못했습니다. "
+            f"지원하는 API 경로를 모두 시도했습니다. {detail}"
+        )
 
     def creator_posts(self, service: str, creator_id: str, offset: int = 0,
-                      query: str | None = None, tag: str | None = None) -> list[Post]:
+                      query: str | None = None, tag: str | None = None,
+                      known_post_keys: set[str] | None = None) -> list[Post]:
         posts, _raw_count = self._fetch_creator_posts_page(
-            service, creator_id, offset=offset, query=query, tag=tag
+            service, creator_id, offset=offset, query=query, tag=tag,
+            known_post_keys=known_post_keys,
         )
         return posts
 
-    def all_creator_posts(self, service: str, creator_id: str, query: str | None = None,
-                         max_pages: int | None = None, tag: str | None = None) -> list[Post]:
-        """Fetch every available 50-item page, optionally restricted to a creator tag."""
+    def all_creator_posts(
+        self, service: str, creator_id: str, query: str | None = None,
+        max_pages: int | None = None, tag: str | None = None,
+        progress: Callable[[str], None] | None = None,
+    ) -> list[Post]:
+        """Fetch creator pages, stopping on duplicates and a generous safety cap."""
         result: list[Post] = []
+        seen_keys: set[str] = set()
         offset = 0
         pages = 0
-        while max_pages is None or pages < max_pages:
-            # Use the original response size rather than the number of records
-            # that parsed successfully. A malformed record must not truncate
-            # every page that follows it.
+        page_limit = MAX_CREATOR_POST_PAGES if max_pages is None else max(
+            0, min(int(max_pages), MAX_CREATOR_POST_PAGES)
+        )
+        last_raw_count = 0
+
+        while pages < page_limit:
             self.last_creator_raw_count = None
-            if tag:
-                page = self.creator_posts(
-                    service, creator_id, offset=offset, query=query, tag=tag
-                )
-            else:
-                page = self.creator_posts(
-                    service, creator_id, offset=offset, query=query
-                )
+            page = self.creator_posts(
+                service, creator_id, offset=offset, query=query, tag=tag,
+                known_post_keys=seen_keys,
+            )
             raw_count = (
                 self.last_creator_raw_count
                 if isinstance(self.last_creator_raw_count, int)
                 else len(page)
             )
-            result.extend(page)
+            last_raw_count = raw_count
+            new_posts = [post for post in page if post.key not in seen_keys]
             pages += 1
+
+            if not new_posts:
+                if progress:
+                    reason = "중복 페이지 감지" if page else "더 이상 게시물이 없음"
+                    progress(
+                        f"게시물 로드 종료 · {reason} · "
+                        f"{len(result):,}개 확보 · {pages}페이지 확인"
+                    )
+                break
+
+            result.extend(new_posts)
+            seen_keys.update(post.key for post in new_posts)
+            if progress:
+                progress(
+                    f"게시물 목록 읽는 중 · {len(result):,}개 확보 · "
+                    f"{pages}/{page_limit}페이지 · offset {offset}"
+                )
+
             if raw_count < 50:
                 break
             offset += 50
+        else:
+            if progress:
+                progress(
+                    f"안전 페이지 한도({page_limit}) 도달 · "
+                    f"{len(result):,}개 게시물 확보"
+                )
+
+        if pages >= page_limit and page_limit > 0 and last_raw_count >= 50 and progress:
+            progress(
+                f"안전 페이지 한도({page_limit}) 도달 · "
+                f"{len(result):,}개 게시물 확보"
+            )
         return result
 
     def recent_posts(self, query: str | None = None, offset: int = 0) -> list[Post]:
