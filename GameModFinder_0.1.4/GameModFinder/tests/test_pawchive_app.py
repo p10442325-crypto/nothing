@@ -516,7 +516,7 @@ class ApiTests(unittest.TestCase):
 
     def test_all_creator_posts_fetches_past_three_pages(self):
         calls = []
-        def page(_service, _creator_id, offset=0, query=None, tag=None):
+        def page(_service, _creator_id, offset=0, query=None, tag=None, known_post_keys=None):
             calls.append((offset, tag))
             count = 50 if offset < 100 else 17
             return [
@@ -530,9 +530,60 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(calls, [(0, None), (50, None), (100, None)])
         self.assertEqual(len(posts), 117)
 
+    def test_creator_posts_tries_another_route_when_current_route_repeats_page(self):
+        first_page = [
+            {"id": str(i), "service": "patreon", "user": "3180459", "title": f"Post {i}"}
+            for i in range(50)
+        ]
+        second_page = [{
+            "id": "50", "service": "patreon", "user": "3180459",
+            "title": "Actual next page",
+        }]
+        client = PawchiveClient()
+        client.min_interval = 0
+        calls = []
+
+        def fake_get(url):
+            calls.append(url)
+            if "o=0" in url:
+                return first_page
+            if "/posts?" in url:
+                return first_page  # This alias ignores the requested offset.
+            if "/api/v1/patreon/user/3180459?o=50" in url:
+                return second_page
+            return first_page
+
+        with patch.object(client, "_get_json", side_effect=fake_get):
+            initial = client.creator_posts("patreon", "3180459", offset=0)
+            next_posts = client.creator_posts(
+                "patreon", "3180459", offset=50,
+                known_post_keys={post.key for post in initial},
+            )
+
+        self.assertEqual(len(initial), 50)
+        self.assertEqual([post.post_id for post in next_posts], ["50"])
+        self.assertGreaterEqual(len(calls), 4)
+
+    def test_all_creator_posts_stops_when_every_route_repeats_same_page(self):
+        repeated_page = [
+            Post(service="patreon", creator_id="3180459", post_id=str(i))
+            for i in range(50)
+        ]
+        calls = []
+
+        def page(_service, _creator_id, offset=0, query=None, tag=None, known_post_keys=None):
+            calls.append(offset)
+            return repeated_page
+
+        with patch.object(PawchiveClient, "creator_posts", side_effect=page):
+            posts = PawchiveClient().all_creator_posts("patreon", "3180459")
+
+        self.assertEqual(len(posts), 50)
+        self.assertEqual(calls, [0, 50])
+
     def test_all_creator_posts_preserves_tag_across_pages(self):
         calls = []
-        def page(_service, _creator_id, offset=0, query=None, tag=None):
+        def page(_service, _creator_id, offset=0, query=None, tag=None, known_post_keys=None):
             calls.append((offset, tag))
             count = 50 if offset == 0 else 3
             return [
