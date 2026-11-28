@@ -13,7 +13,7 @@ import tarfile
 import unittest
 import zipfile
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
 from pawchive_app import downloads
@@ -429,6 +429,67 @@ class ApiTests(unittest.TestCase):
         posts = PawchiveClient().creator_posts("fanbox", "1234", offset=50)
         self.assertEqual(posts[0].post_id, "88")
         self.assertIn("/fanbox/user/1234?o=50", mock_urlopen.call_args.args[0].full_url)
+
+    @patch("pawchive_app.api.urlopen")
+    def test_creator_posts_falls_back_to_posts_route_and_nested_payload(self, mock_urlopen):
+        missing_route = HTTPError(
+            "https://pawchive.pw/api/v1/patreon/user/124138802/posts?o=0",
+            404, "Not Found", {}, None,
+        )
+        mock_urlopen.side_effect = [
+            missing_route,
+            FakeResponse(json.dumps({
+                "data": {"posts": [{
+                    "id": "post-1", "service": "patreon",
+                    "user": "124138802", "title": "Loaded through fallback",
+                }]}
+            }).encode()),
+        ]
+        client = PawchiveClient()
+        client.min_interval = 0
+
+        posts = client.creator_posts("patreon", "124138802")
+
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0].title, "Loaded through fallback")
+        requested_urls = [
+            call.args[0].full_url for call in mock_urlopen.call_args_list
+        ]
+        self.assertIn("/api/v1/patreon/user/124138802/posts?", requested_urls[0])
+        self.assertIn("/api/v1/patreon/user/124138802/posts?", requested_urls[1])
+        self.assertIn("fields=", requested_urls[0])
+        self.assertIn("o=0", requested_urls[1])
+
+    @patch("pawchive_app.api.urlopen")
+    def test_all_creator_posts_uses_raw_count_when_some_records_fail_parsing(self, mock_urlopen):
+        first_page = [
+            {
+                "id": str(index), "service": "fanbox",
+                "user": "creator-1", "title": f"Post {index}",
+            }
+            for index in range(49)
+        ]
+        first_page.append({"title": "Malformed record without an ID"})
+        second_page = [{
+            "id": "50", "service": "fanbox",
+            "user": "creator-1", "title": "Second page",
+        }]
+        mock_urlopen.side_effect = [
+            FakeResponse(json.dumps(first_page).encode()),
+            FakeResponse(json.dumps(second_page).encode()),
+        ]
+        client = PawchiveClient()
+        client.min_interval = 0
+
+        posts = client.all_creator_posts("fanbox", "creator-1")
+
+        self.assertEqual(len(posts), 50)
+        requested_urls = [
+            call.args[0].full_url for call in mock_urlopen.call_args_list
+        ]
+        self.assertEqual(len(requested_urls), 2)
+        self.assertIn("o=0", requested_urls[0])
+        self.assertIn("o=50", requested_urls[1])
 
     @patch("pawchive_app.api.urlopen")
     def test_creator_tags_endpoint_parses_tag_names(self, mock_urlopen):
