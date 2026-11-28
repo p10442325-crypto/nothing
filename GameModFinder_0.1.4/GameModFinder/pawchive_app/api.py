@@ -35,6 +35,8 @@ class PawchiveClient:
         self.user_agent = user_agent
         self._last_request = 0.0
         self.last_detail_failures = 0
+        self.last_creator_raw_count: int | None = None
+        self.last_creator_parse_failures = 0
         self._playwright = None
         self._browser = None
         self._context = None
@@ -113,7 +115,7 @@ class PawchiveClient:
             if response is None:
                 raise PawchiveError("Chrome/Edge에서 Pawchive HTTP 응답을 받지 못했습니다.")
             if response.status == 404:
-                return "[]"
+                raise PawchiveError("Pawchive API 경로를 찾지 못했습니다 (HTTP 404).")
             if response.status == 429:
                 raise PawchiveError("Pawchive 요청 제한(429)에 도달했습니다. 잠시 후 다시 시도해 주세요.")
             if response.status >= 400:
@@ -140,7 +142,10 @@ class PawchiveClient:
         elapsed = time.monotonic() - self._last_request
         if elapsed < self.min_interval:
             time.sleep(self.min_interval - elapsed)
-        url = self.api_base + "/" + path.lstrip("/")
+        url = (
+            path if path.startswith(("https://", "http://"))
+            else self.api_base + "/" + path.lstrip("/")
+        )
         if params:
             clean = {key: value for key, value in params.items() if value is not None}
             if clean:
@@ -158,7 +163,7 @@ class PawchiveClient:
         except HTTPError as exc:
             self._last_request = time.monotonic()
             if exc.code == 404:
-                return []
+                raise PawchiveError(f"Pawchive API 경로를 찾지 못했습니다 (HTTP 404): {path}") from exc
             if exc.code == 429:
                 raise PawchiveError("Pawchive 요청 제한(429)에 도달했습니다. 잠시 후 다시 시도해 주세요.") from exc
             if exc.code not in (403, 500, 502, 503, 520, 521, 522, 524):
@@ -180,15 +185,36 @@ class PawchiveClient:
             ) from browser_error
 
     @staticmethod
-    def _list_payload(payload: Any, label: str) -> list[dict[str, Any]]:
+    def _list_payload_with_count(
+        payload: Any, label: str
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Normalize list responses while retaining the server's raw item count."""
         if isinstance(payload, list):
-            return [item for item in payload if isinstance(item, dict)]
+            return [item for item in payload if isinstance(item, dict)], len(payload)
+
         if isinstance(payload, dict):
+            # Pawchive clients in the wild have observed both flat and nested
+            # wrappers. Prefer known collection keys before a generic fallback.
             for key in ("posts", "creators", "results", "data", "items"):
                 value = payload.get(key)
                 if isinstance(value, list):
-                    return [item for item in value if isinstance(item, dict)]
+                    return [item for item in value if isinstance(item, dict)], len(value)
+                if isinstance(value, dict):
+                    for nested_key in ("posts", "results", "items", "data"):
+                        nested = value.get(nested_key)
+                        if isinstance(nested, list):
+                            return [item for item in nested if isinstance(item, dict)], len(nested)
+
+            # Some API versions wrap the list under a renamed collection key.
+            for key, value in payload.items():
+                if isinstance(value, list):
+                    return [item for item in value if isinstance(item, dict)], len(value)
+
         raise PawchiveError(f"{label} 응답 형식이 예상과 다릅니다.")
+
+    @staticmethod
+    def _list_payload(payload: Any, label: str) -> list[dict[str, Any]]:
+        return PawchiveClient._list_payload_with_count(payload, label)[0]
 
     def list_creators(self) -> list[Creator]:
         raw = self._list_payload(self._get_json("/creators"), "크리에이터 목록")
@@ -271,23 +297,89 @@ class PawchiveClient:
                 result.append(tag)
         return sorted(result, key=str.casefold)
 
-    def creator_posts(self, service: str, creator_id: str, offset: int = 0,
-                      query: str | None = None, tag: str | None = None) -> list[Post]:
+    def _creator_posts_endpoints(
+        self, service: str, creator_id: str, offset: int,
+        query: str | None = None, tag: str | None = None,
+    ) -> list[str]:
+        """Build compatible creator-list routes used by current Pawchive clients."""
+        parsed = urlparse(self.api_base)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        api_path = parsed.path.rstrip("/")
+        if api_path.endswith("/api/v1"):
+            site_root = origin + api_path[:-len("/api/v1")]
+        else:
+            site_root = origin
+
+        creator_path = (
+            f"/{quote(service, safe='')}/user/{quote(creator_id, safe='')}"
+        )
+        fields = (
+            "id,user,service,title,shared_file,added,published,edited,"
+            "file,attachments,tags,content,files,inline"
+        )
+        common = {key: value for key, value in (("q", query), ("tag", tag)) if value is not None}
+        candidates = [
+            (f"{site_root}/api/v1{creator_path}/posts", {**common, "o": offset, "fields": fields}),
+            (f"{site_root}/api/v1{creator_path}/posts", {**common, "o": offset}),
+            (f"{site_root}/api/v1{creator_path}", {**common, "o": offset}),
+            (f"{site_root}/api{creator_path}", {**common, "o": offset}),
+            (f"{site_root}/api/v1{creator_path}", {**common, "offset": offset, "limit": 50}),
+        ]
+        return [
+            url + ("?" + urlencode(params) if params else "")
+            for url, params in candidates
+        ]
+
+    def _fetch_creator_posts_page(
+        self, service: str, creator_id: str, offset: int = 0,
+        query: str | None = None, tag: str | None = None,
+    ) -> tuple[list[Post], int]:
         if offset < 0 or offset % 50:
             raise ValueError("Pawchive offset은 0 이상의 50 단위여야 합니다.")
-        path = f"/{quote(service, safe='')}/user/{quote(creator_id, safe='')}"
-        raw = self._list_payload(
-            self._get_json(path, {"q": query, "tag": tag, "o": offset}),
-            "크리에이터 게시물 목록",
-        )
+
+        errors: list[str] = []
+        payload_items: list[dict[str, Any]] | None = None
+        raw_count = 0
+        for url in self._creator_posts_endpoints(service, creator_id, offset, query, tag):
+            try:
+                payload = self._get_json(url)
+                payload_items, raw_count = self._list_payload_with_count(
+                    payload, "크리에이터 게시물 목록"
+                )
+                break
+            except PawchiveError as exc:
+                # A rate limit is global; trying several aliases would only
+                # increase traffic. Route/shape errors should try the next alias.
+                if "429" in str(exc):
+                    raise
+                errors.append(f"{url}: {exc}")
+
+        if payload_items is None:
+            detail = " | ".join(errors[-5:])
+            raise PawchiveError(
+                "크리에이터 게시물 목록을 가져오지 못했습니다. "
+                f"지원하는 API 경로를 모두 시도했습니다. {detail}"
+            )
+
         creator = Creator(service=service, creator_id=creator_id)
         result: list[Post] = []
-        for item in raw:
+        parse_failures = 0
+        for item in payload_items:
             try:
                 result.append(Post.from_api(item, creator))
             except ValueError:
-                continue
-        return result
+                parse_failures += 1
+
+        self.last_creator_raw_count = raw_count
+        self.last_creator_parse_failures = parse_failures
+        return result, raw_count
+
+    def creator_posts(self, service: str, creator_id: str, offset: int = 0,
+                      query: str | None = None, tag: str | None = None) -> list[Post]:
+        posts, _raw_count = self._fetch_creator_posts_page(
+            service, creator_id, offset=offset, query=query, tag=tag
+        )
+        return posts
 
     def all_creator_posts(self, service: str, creator_id: str, query: str | None = None,
                          max_pages: int | None = None, tag: str | None = None) -> list[Post]:
@@ -296,6 +388,10 @@ class PawchiveClient:
         offset = 0
         pages = 0
         while max_pages is None or pages < max_pages:
+            # Use the original response size rather than the number of records
+            # that parsed successfully. A malformed record must not truncate
+            # every page that follows it.
+            self.last_creator_raw_count = None
             if tag:
                 page = self.creator_posts(
                     service, creator_id, offset=offset, query=query, tag=tag
@@ -304,9 +400,14 @@ class PawchiveClient:
                 page = self.creator_posts(
                     service, creator_id, offset=offset, query=query
                 )
+            raw_count = (
+                self.last_creator_raw_count
+                if isinstance(self.last_creator_raw_count, int)
+                else len(page)
+            )
             result.extend(page)
             pages += 1
-            if len(page) < 50:
+            if raw_count < 50:
                 break
             offset += 50
         return result
