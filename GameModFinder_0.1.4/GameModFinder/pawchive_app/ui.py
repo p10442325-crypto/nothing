@@ -1261,10 +1261,11 @@ class MainWindow(QMainWindow):
         service, creator_id = item.data(Qt.UserRole)
         owner = (service, creator_id)
 
-        def task():
+        def task(report):
             with self._client() as client:
-                posts = client.all_creator_posts(service, creator_id, tag=tag)
-                posts = client.complete_post_metadata(posts)
+                posts = client.all_creator_posts(
+                    service, creator_id, tag=tag, progress=report
+                )
             self.database.save_posts(posts)
             return posts
 
@@ -1274,7 +1275,7 @@ class MainWindow(QMainWindow):
             self.creator_browser.set_posts(posts)
             self.status.setText(f"태그 '{tag}' 게시물 {len(posts)}개")
 
-        self._run_task(f"'{tag}' 태그 게시물 불러오는 중…", task, done)
+        self._run_progress_task(f"'{tag}' 태그 게시물 불러오는 중…", task, done)
 
     def refresh_selected_creator(self) -> None:
         item = self.creator_list.currentItem()
@@ -1283,12 +1284,17 @@ class MainWindow(QMainWindow):
             return
         service, creator_id = item.data(Qt.UserRole)
 
-        def task():
+        def task(report):
             with self._client() as client:
-                posts = client.all_creator_posts(service, creator_id)
-                posts = client.complete_post_metadata(posts)
+                # Load the list first. Resolving detail metadata for thousands
+                # of partial posts here can turn a normal refresh into a very
+                # long sequence of per-post network requests.
+                posts = client.all_creator_posts(
+                    service, creator_id, progress=report
+                )
             self.database.save_posts(posts)
             self.database.update_sync_state(service, creator_id, len(posts), datetime.now().isoformat(), "")
+            report(f"게시물 {len(posts):,}개 저장 완료")
             return posts
 
         def done(posts):
@@ -1297,7 +1303,7 @@ class MainWindow(QMainWindow):
             self._load_following_local()
             self.status.setText(f"{len(posts)}개 게시물을 가져왔습니다.")
 
-        self._run_task("크리에이터 게시물 가져오는 중…", task, done)
+        self._run_progress_task("크리에이터 게시물 가져오는 중…", task, done)
 
     def unfollow_selected_creator(self) -> None:
         item = self.creator_list.currentItem()
