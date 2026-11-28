@@ -428,7 +428,7 @@ class ApiTests(unittest.TestCase):
         ]).encode())
         posts = PawchiveClient().creator_posts("fanbox", "1234", offset=50)
         self.assertEqual(posts[0].post_id, "88")
-        self.assertIn("/fanbox/user/1234?o=50", mock_urlopen.call_args.args[0].full_url)
+        self.assertIn("/fanbox/user/1234/posts?o=50", mock_urlopen.call_args.args[0].full_url)
 
     @patch("pawchive_app.api.urlopen")
     def test_creator_posts_falls_back_to_posts_route_and_nested_payload(self, mock_urlopen):
