@@ -129,15 +129,22 @@ class DesktopSmokeTests(unittest.TestCase):
         search_geometry = browser.search_input.geometry()
 
         browser.search_input.setText("sample-mod.zip")
+        self.assertTrue(browser._filter_debounce.isActive())
+        browser._filter_debounce.stop()
+        browser.filter_posts(browser.search_input.text())
         self.assertFalse(browser.items.item(0).isHidden())
         self.assertIn("1", browser.list_count.text())
         browser.search_input.setText("not-a-real-post")
+        browser._filter_debounce.stop()
+        browser.filter_posts(browser.search_input.text())
         self.assertTrue(browser.items.item(0).isHidden())
         self.assertEqual(browser.list_empty.text(), "검색 결과가 없습니다.")
         self.assertEqual(browser.list_content.currentWidget(), browser.list_empty)
         self.app.processEvents()
         self.assertEqual(browser.search_input.geometry(), search_geometry)
         browser.search_input.clear()
+        browser._filter_debounce.stop()
+        browser.filter_posts(browser.search_input.text())
         self.assertEqual(browser.list_content.currentWidget(), browser.items)
         self.assertFalse(browser.items.item(0).isHidden())
 
@@ -208,6 +215,48 @@ class DesktopSmokeTests(unittest.TestCase):
         browser._populate_attachment_cards(post)
         self.assertEqual(len(browser.attachment_buttons), 1)
         self.assertEqual(browser.attachment_buttons[0].text(), "앱에서 다운로드")
+        browser.close()
+
+
+    def test_post_browser_search_can_limit_title_or_content(self):
+        title_post = Post.from_api({
+            "id": "title-search",
+            "service": "fanbox",
+            "user": "creator-1",
+            "title": "needle exists in title",
+            "content": "ordinary body",
+            "file": {"name": "title-pack.zip", "path": "/data/title.zip"},
+        })
+        content_post = Post.from_api({
+            "id": "content-search",
+            "service": "fanbox",
+            "user": "creator-2",
+            "title": "ordinary title",
+            "content": "needle exists in body",
+            "file": {"name": "content-pack.zip", "path": "/data/content.zip"},
+        })
+        browser = ui.PostBrowser()
+        with patch.object(ui.PostBrowser, "_thumbnail_url_for_post", return_value=""):
+            browser.set_posts([title_post, content_post])
+
+        browser.search_input.setText("needle")
+        self.assertTrue(browser._filter_debounce.isActive())
+        browser._filter_debounce.stop()
+        browser.filter_posts(browser.search_input.text())
+        self.assertFalse(browser.items.item(0).isHidden())
+        self.assertFalse(browser.items.item(1).isHidden())
+
+        browser.search_content_checkbox.setChecked(False)
+        self.assertFalse(browser.items.item(0).isHidden())
+        self.assertTrue(browser.items.item(1).isHidden())
+
+        browser.search_title_checkbox.setChecked(False)
+        self.assertTrue(browser.items.item(0).isHidden())
+        self.assertTrue(browser.items.item(1).isHidden())
+
+        browser.search_content_checkbox.setChecked(True)
+        self.assertTrue(browser.items.item(0).isHidden())
+        self.assertFalse(browser.items.item(1).isHidden())
         browser.close()
 
     def test_post_browser_appends_next_page_without_resetting_local_search(self):
