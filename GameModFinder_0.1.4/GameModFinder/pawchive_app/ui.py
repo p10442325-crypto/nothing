@@ -141,8 +141,31 @@ class PostBrowser(QWidget):
         self.search_input = QLineEdit(self.list_page)
         self.search_input.setPlaceholderText("게시물 제목 · 본문 · 크리에이터 · 첨부파일 검색")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(self.filter_posts)
+        self._filter_debounce = QTimer(self)
+        self._filter_debounce.setSingleShot(True)
+        self._filter_debounce.setInterval(180)
+        self._filter_debounce.timeout.connect(self._apply_pending_filter)
+        self.search_input.textChanged.connect(self._schedule_filter_posts)
         list_layout.addWidget(self.search_input)
+
+        search_scope = QHBoxLayout()
+        search_scope_label = QLabel("검색 대상")
+        search_scope_label.setObjectName("Subtle")
+        self.search_title_checkbox = QCheckBox("제목")
+        self.search_title_checkbox.setObjectName("SearchTitleCheckBox")
+        self.search_title_checkbox.setToolTip("게시물 제목을 검색 대상에 포함합니다.")
+        self.search_title_checkbox.setChecked(True)
+        self.search_content_checkbox = QCheckBox("내용")
+        self.search_content_checkbox.setObjectName("SearchContentCheckBox")
+        self.search_content_checkbox.setToolTip("게시물 본문을 검색 대상에 포함합니다.")
+        self.search_content_checkbox.setChecked(True)
+        self.search_title_checkbox.toggled.connect(self._apply_current_filter)
+        self.search_content_checkbox.toggled.connect(self._apply_current_filter)
+        search_scope.addWidget(search_scope_label)
+        search_scope.addWidget(self.search_title_checkbox)
+        search_scope.addWidget(self.search_content_checkbox)
+        search_scope.addStretch()
+        list_layout.addLayout(search_scope)
 
         # Rectangular image cards with wrapped titles.
         self.items = QListWidget()
@@ -232,6 +255,7 @@ class PostBrowser(QWidget):
 
         self.session_cookie = ""
         self.posts: list[Post] = []
+        self._search_cache: list[tuple[str, str, str]] = []
         self.current_post: Post | None = None
         self.attachment_buttons: list[QPushButton] = []
 
@@ -332,11 +356,15 @@ class PostBrowser(QWidget):
         self._thumbnail_loaded.clear()
         self._thumbnail_failed_urls.clear()
         self._thumbnail_items.clear()
+        self._filter_debounce.stop()
 
         self.posts = []
+        self._search_cache.clear()
         self.items.clear()
         self.current_post = None
+        self.search_input.blockSignals(True)
         self.search_input.clear()
+        self.search_input.blockSignals(False)
         self.stack.setCurrentWidget(self.list_page)
         self.set_pagination(False)
 
@@ -364,6 +392,7 @@ class PostBrowser(QWidget):
                 continue
             existing.add(key)
             self.posts.append(post)
+            self._search_cache.append(self._build_search_cache(post))
 
             item = QListWidgetItem(post.title or "(제목 없음)")
             item.setData(Qt.UserRole, post)
@@ -390,39 +419,82 @@ class PostBrowser(QWidget):
             "다음 페이지 불러오는 중…" if loading else "다음 페이지 불러오기"
         )
 
-    def filter_posts(self, query: str = "") -> None:
-        """Filter the loaded archive-post list without discarding cached posts."""
-        needle = " ".join((query or "").casefold().split())
-        visible_count = 0
-        for index, post in enumerate(self.posts):
-            item = self.items.item(index)
-            if item is None:
-                continue
-            attachment_text = " ".join(
-                f"{attachment.name} {attachment.path}" for attachment in post.files
-            )
-            searchable = " ".join((
-                post.title, post.content, post.service, post.creator_id,
-                post.post_id, attachment_text,
-            )).casefold()
-            visible = not needle or needle in searchable
-            item.setHidden(not visible)
-            if visible:
-                visible_count += 1
+    @staticmethod
+    def _normalize_search_text(value: str | None) -> str:
+        return " ".join((value or "").casefold().split())
 
-        self.list_count.setText(
-            f"{visible_count:,} / {len(self.posts):,}개" if needle
-            else f"{len(self.posts):,}개"
+    @classmethod
+    def _build_search_cache(cls, post: Post) -> tuple[str, str, str]:
+        attachment_text = " ".join(
+            f"{attachment.name} {attachment.path}" for attachment in post.files
         )
-        if not self.posts:
-            self.list_empty.setText("압축파일이 첨부된 게시물이 없습니다.")
-            self.list_content.setCurrentWidget(self.list_empty)
-        elif visible_count == 0:
-            self.list_empty.setText("검색 결과가 없습니다.")
-            self.list_content.setCurrentWidget(self.list_empty)
-        else:
-            self.list_content.setCurrentWidget(self.items)
-        self._thumbnail_debounce.start()
+        title_text = cls._normalize_search_text(post.title)
+        content_text = cls._normalize_search_text(post.content)
+        metadata_text = cls._normalize_search_text(" ".join((
+            post.service, post.creator_id, post.post_id, attachment_text,
+        )))
+        return title_text, content_text, metadata_text
+
+    def _schedule_filter_posts(self, *_args) -> None:
+        # Wait until typing pauses so the item view is laid out only once per query.
+        self._filter_debounce.start()
+
+    def _apply_pending_filter(self) -> None:
+        self.filter_posts(self.search_input.text())
+
+    def _apply_current_filter(self, *_args) -> None:
+        self._filter_debounce.stop()
+        self.filter_posts(self.search_input.text())
+
+    def filter_posts(self, query: str = "") -> None:
+        """Filter cached post fields without forcing a full list repaint per keystroke."""
+        needle = self._normalize_search_text(query)
+        include_title = self.search_title_checkbox.isChecked()
+        include_content = self.search_content_checkbox.isChecked()
+        visible_count = 0
+
+        # QListView can repaint and relayout thousands of cards while each item is
+        # hidden. Batch the changes and repaint once to avoid visible flicker.
+        self.items.setUpdatesEnabled(False)
+        try:
+            for index in range(len(self.posts)):
+                item = self.items.item(index)
+                if item is None:
+                    continue
+                title_text, content_text, metadata_text = self._search_cache[index]
+                searchable = " ".join(
+                    value for enabled, value in (
+                        (include_title, title_text),
+                        (include_content, content_text),
+                        (True, metadata_text),
+                    ) if enabled and value
+                )
+                visible = not needle or needle in searchable
+                hidden = not visible
+                if item.isHidden() != hidden:
+                    item.setHidden(hidden)
+                if visible:
+                    visible_count += 1
+
+            self.list_count.setText(
+                f"{visible_count:,} / {len(self.posts):,}개" if needle
+                else f"{len(self.posts):,}개"
+            )
+            if not self.posts:
+                self.list_empty.setText("압축파일이 첨부된 게시물이 없습니다.")
+                self.list_content.setCurrentWidget(self.list_empty)
+            elif visible_count == 0:
+                self.list_empty.setText("검색 결과가 없습니다.")
+                self.list_content.setCurrentWidget(self.list_empty)
+            else:
+                self.list_content.setCurrentWidget(self.items)
+        finally:
+            self.items.setUpdatesEnabled(True)
+            self.items.viewport().update()
+
+        # Keep thumbnail work debounced too; it now runs only after filtering settles.
+        if visible_count:
+            self._thumbnail_debounce.start()
 
     def _refresh_pending_card_layout(self) -> None:
         self._refresh_card_layout(self._pending_layout_generation)
