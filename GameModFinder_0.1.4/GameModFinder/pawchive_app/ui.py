@@ -175,8 +175,9 @@ class PostBrowser(QWidget):
         self.items.setWrapping(True)
         self.items.setResizeMode(QListView.Adjust)
         self.items.setMovement(QListView.Static)
-        self.items.setLayoutMode(QListView.Batched)
-        self.items.setBatchSize(48)
+        # Batched layout incrementally rearranges visible cards and makes them
+        # flash while filtering large feeds. Lay out each filtered result set once.
+        self.items.setLayoutMode(QListView.SinglePass)
         self.items.setWordWrap(True)
         self.items.setUniformItemSizes(True)
         self.items.setVerticalScrollMode(QListView.ScrollPerPixel)
@@ -453,9 +454,12 @@ class PostBrowser(QWidget):
         include_content = self.search_content_checkbox.isChecked()
         visible_count = 0
 
-        # QListView can repaint and relayout thousands of cards while each item is
-        # hidden. Batch the changes and repaint once to avoid visible flicker.
+        # Hiding rows one by one otherwise exposes intermediate grid layouts.
+        # Freeze both the view and viewport and perform a single layout pass.
+        scroll_bar = self.items.verticalScrollBar()
+        scroll_position = scroll_bar.value()
         self.items.setUpdatesEnabled(False)
+        self.items.viewport().setUpdatesEnabled(False)
         try:
             for index in range(len(self.posts)):
                 item = self.items.item(index)
@@ -488,8 +492,12 @@ class PostBrowser(QWidget):
                 self.list_content.setCurrentWidget(self.list_empty)
             else:
                 self.list_content.setCurrentWidget(self.items)
+
+            self.items.doItemsLayout()
         finally:
+            self.items.viewport().setUpdatesEnabled(True)
             self.items.setUpdatesEnabled(True)
+            scroll_bar.setValue(min(scroll_position, scroll_bar.maximum()))
             self.items.viewport().update()
 
         # Keep thumbnail work debounced too; it now runs only after filtering settles.
@@ -699,6 +707,7 @@ class SettingsPage(QWidget):
     changed = Signal()
     check_updates_requested = Signal()
     apply_update_requested = Signal()
+    force_stop_tasks_requested = Signal()
 
     def __init__(self, settings: dict, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -771,7 +780,16 @@ class SettingsPage(QWidget):
         self.apply_update_button.clicked.connect(
             lambda: self.apply_update_requested.emit()
         )
+        self.force_stop_tasks_button = QPushButton("진행 중 작업 강제 종료")
+        self.force_stop_tasks_button.setToolTip(
+            "게시물 동기화, 다운로드 및 미리보기 작업을 즉시 중단합니다. "
+            "다운로드 중인 파일은 불완전한 상태로 남을 수 있습니다."
+        )
+        self.force_stop_tasks_button.clicked.connect(
+            lambda: self.force_stop_tasks_requested.emit()
+        )
         update_buttons.addWidget(self.check_updates_button)
+        update_buttons.addWidget(self.force_stop_tasks_button)
         update_buttons.addWidget(self.apply_update_button)
         update_layout.addLayout(update_buttons)
         layout.addWidget(update_panel)
@@ -1099,6 +1117,9 @@ class MainWindow(QMainWindow):
         self.settings_page.changed.connect(self._settings_changed)
         self.settings_page.check_updates_requested.connect(self.check_for_updates)
         self.settings_page.apply_update_requested.connect(self.prepare_and_apply_update)
+        self.settings_page.force_stop_tasks_requested.connect(
+            self._confirm_force_stop_app_tasks
+        )
         self.tabs.addTab(self.settings_page, "설정")
         self._refresh_download_history()
 
@@ -1931,27 +1952,134 @@ class MainWindow(QMainWindow):
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
-    def _has_active_app_tasks(self) -> bool:
-        active = list(self.workers) + list(self.download_workers) + list(self._creator_tag_workers)
+    def _active_app_workers(self) -> list[QThread]:
+        """Return every tracked background QThread without duplicate entries."""
+        candidates = (
+            list(self.workers)
+            + list(self.download_workers)
+            + list(self._creator_tag_workers)
+        )
         for browser in (
             getattr(self, "following_browser", None),
             getattr(self, "creator_browser", None),
             getattr(self, "explore_browser", None),
         ):
-            if browser is not None:
-                active.extend(getattr(browser, "_thumbnail_workers", set()))
-                content = getattr(browser, "content", None)
-                if content is not None:
-                    active.extend(getattr(content, "_pending", {}).values())
-        return any(worker.isRunning() for worker in active)
+            if browser is None:
+                continue
+            candidates.extend(getattr(browser, "_thumbnail_workers", set()))
+            content = getattr(browser, "content", None)
+            if content is not None:
+                candidates.extend(getattr(content, "_pending", {}).values())
+
+        active: list[QThread] = []
+        seen: set[int] = set()
+        for worker in candidates:
+            if worker is None or id(worker) in seen:
+                continue
+            seen.add(id(worker))
+            try:
+                if worker.isRunning():
+                    active.append(worker)
+            except RuntimeError:
+                # A Qt object may already have been deleted by its owner.
+                continue
+        return active
+
+    def _has_active_app_tasks(self) -> bool:
+        return bool(self._active_app_workers())
+
+    def _force_stop_active_app_tasks(self) -> bool:
+        """Stop tracked workers, using Qt's hard termination only as a last resort.
+
+        Hard termination can interrupt a file write, so the UI must warn users
+        that in-progress downloads may need to be deleted or downloaded again.
+        """
+        active = self._active_app_workers()
+        if not active:
+            return True
+
+        # Prevent queued image work from being restarted when a current worker exits.
+        for browser in (
+            getattr(self, "following_browser", None),
+            getattr(self, "creator_browser", None),
+            getattr(self, "explore_browser", None),
+        ):
+            if browser is None:
+                continue
+            browser._thumbnail_generation += 1
+            browser._thumbnail_queue.clear()
+            browser._thumbnail_pending.clear()
+            debounce = getattr(browser, "_thumbnail_debounce", None)
+            if debounce is not None:
+                debounce.stop()
+            content = getattr(browser, "content", None)
+            if content is not None:
+                getattr(content, "_queued", []).clear()
+                pending = getattr(content, "_pending", None)
+                if isinstance(pending, dict):
+                    pending.clear()
+
+        for worker in active:
+            try:
+                worker.requestInterruption()
+            except RuntimeError:
+                pass
+
+        # Give a worker a brief chance to return on its own before terminating it.
+        for worker in active:
+            try:
+                if worker.isRunning() and not worker.wait(200):
+                    worker.terminate()
+                    worker.wait(2000)
+            except RuntimeError:
+                continue
+
+        self._explore_loading = False
+        remaining = self._active_app_workers()
+        if remaining:
+            self.status.setText(f"작업 {len(remaining)}개를 종료하지 못했습니다.")
+            QMessageBox.warning(
+                self, "작업 종료 실패",
+                "일부 작업이 아직 종료되지 않았습니다. 앱을 종료하거나 다시 시도해 주세요."
+            )
+            return False
+
+        self.status.setText(f"진행 중 작업 {len(active)}개를 강제 종료했습니다.")
+        return True
+
+    def _confirm_force_stop_app_tasks(self) -> None:
+        active = self._active_app_workers()
+        if not active:
+            QMessageBox.information(self, "진행 중인 작업 없음", "현재 종료할 작업이 없습니다.")
+            return
+        answer = QMessageBox.warning(
+            self,
+            "작업 강제 종료",
+            f"진행 중인 작업 {len(active)}개를 강제로 종료할까요?\n\n"
+            "다운로드 중인 파일은 불완전하게 남을 수 있으며, "
+            "동기화 중이면 마지막 페이지가 저장되지 않을 수 있습니다.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes:
+            self._force_stop_active_app_tasks()
 
     def check_for_updates(self) -> None:
         if self._has_active_app_tasks():
-            QMessageBox.information(
-                self, "작업 진행 중",
-                "다운로드나 게시물 불러오기가 끝난 뒤 업데이트를 확인해 주세요."
+            active_count = len(self._active_app_workers())
+            answer = QMessageBox.warning(
+                self,
+                "작업 진행 중",
+                f"현재 {active_count}개의 작업이 진행 중입니다.\n\n"
+                "강제 종료 후 업데이트 확인을 계속할까요? "
+                "다운로드 중인 파일은 불완전하게 남을 수 있습니다.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
             )
-            return
+            if answer != QMessageBox.Yes:
+                return
+            if not self._force_stop_active_app_tasks():
+                return
         page = self.settings_page
         page.check_updates_button.setEnabled(False)
         page.apply_update_button.hide()
