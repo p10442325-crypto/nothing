@@ -167,6 +167,13 @@ class PostBrowser(QWidget):
         search_scope.addStretch()
         list_layout.addLayout(search_scope)
 
+        # Keep this feedback row in place so zero-result intermediate queries
+        # do not swap the card view out and back in while the user is typing.
+        self.search_feedback = QLabel("")
+        self.search_feedback.setObjectName("Subtle")
+        self.search_feedback.setFixedHeight(22)
+        list_layout.addWidget(self.search_feedback)
+
         # Rectangular image cards with wrapped titles.
         self.items = QListWidget()
         self.items.setObjectName("PostList")
@@ -485,12 +492,16 @@ class PostBrowser(QWidget):
                 else f"{len(self.posts):,}개"
             )
             if not self.posts:
+                self.search_feedback.clear()
                 self.list_empty.setText("압축파일이 첨부된 게시물이 없습니다.")
                 self.list_content.setCurrentWidget(self.list_empty)
             elif visible_count == 0:
-                self.list_empty.setText("검색 결과가 없습니다.")
-                self.list_content.setCurrentWidget(self.list_empty)
+                self.search_feedback.setText("검색 결과가 없습니다.")
+                # Keep QListWidget mounted; switching the stacked page for every
+                # partial query caused the entire mod-card list to flash.
+                self.list_content.setCurrentWidget(self.items)
             else:
+                self.search_feedback.clear()
                 self.list_content.setCurrentWidget(self.items)
 
             self.items.doItemsLayout()
