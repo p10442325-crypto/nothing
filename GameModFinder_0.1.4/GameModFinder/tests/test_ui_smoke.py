@@ -1,5 +1,7 @@
 import os
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -112,6 +114,7 @@ class DesktopSmokeTests(unittest.TestCase):
         browser._populate_attachment_cards(post)
         self.assertFalse(hasattr(browser, "analysis_buttons"))
         self.assertEqual(browser.items.viewMode(), ui.QListView.IconMode)
+        self.assertEqual(browser.items.layoutMode(), ui.QListView.SinglePass)
         self.assertEqual(browser.items.verticalScrollMode(), ui.QListView.ScrollPerPixel)
         self.assertEqual(browser.items.verticalScrollBar().singleStep(), 24)
         browser.resize(1200, 760)
@@ -258,6 +261,35 @@ class DesktopSmokeTests(unittest.TestCase):
         self.assertTrue(browser.items.item(0).isHidden())
         self.assertFalse(browser.items.item(1).isHidden())
         browser.close()
+
+    def test_force_stop_action_stops_tracked_background_workers(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ, {"APPDATA": temp_dir, "LOCALAPPDATA": temp_dir}
+        ):
+            with patch.object(ui.MainWindow, "_load_creators"), patch.object(
+                ui.MainWindow, "_load_following_local"
+            ):
+                window = MainWindow()
+
+            started = threading.Event()
+
+            def long_task():
+                started.set()
+                while not worker.isInterruptionRequested():
+                    time.sleep(0.01)
+                return None
+
+            worker = ui.TaskThread(long_task)
+            window.workers.add(worker)
+            worker.start()
+            self.assertTrue(started.wait(2))
+            self.assertTrue(window._has_active_app_tasks())
+            self.assertTrue(window._force_stop_active_app_tasks())
+            self.assertFalse(worker.isRunning())
+            self.assertFalse(window._has_active_app_tasks())
+            self.assertTrue(hasattr(window.settings_page, "force_stop_tasks_button"))
+            window.close()
+            self.app.processEvents()
 
     def test_post_browser_appends_next_page_without_resetting_local_search(self):
         first = Post.from_api({
