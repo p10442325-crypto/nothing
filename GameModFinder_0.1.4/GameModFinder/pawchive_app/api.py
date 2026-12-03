@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, local
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from .models import Creator, Post
@@ -14,6 +14,8 @@ from .models import Creator, Post
 DEFAULT_API = "https://pawchive.pw/api/v1"
 APP_USER_AGENT = "PawchiveModFinder/1.0 (+https://github.com/p10442325-crypto/nothing)"
 MAX_CREATOR_POST_PAGES = 120
+_REQUEST_LOCK = Lock()
+_LAST_REQUEST_AT = 0.0
 
 
 class PawchiveError(RuntimeError):
@@ -34,7 +36,6 @@ class PawchiveClient:
         self.timeout = max(5, int(timeout))
         self.min_interval = max(1.0, float(min_interval))
         self.user_agent = user_agent
-        self._last_request = 0.0
         self.last_detail_failures = 0
         self.last_creator_raw_count: int | None = None
         self.last_creator_parse_failures = 0
@@ -69,13 +70,21 @@ class PawchiveClient:
     def __del__(self) -> None:
         self.close()
 
+    def _wait_for_request_slot(self) -> None:
+        global _LAST_REQUEST_AT
+        with _REQUEST_LOCK:
+            remaining = self.min_interval - (time.monotonic() - _LAST_REQUEST_AT)
+            if remaining > 0:
+                time.sleep(remaining)
+            _LAST_REQUEST_AT = time.monotonic()
+
     def _browser_get_text(self, url: str) -> str:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
             raise PawchiveError(
-                "Python 연결이 차단됐고 브라우저 연결 패키지도 없습니다. "
-                "앱 폴더에서 run.bat을 다시 실행해 주세요."
+                "Python 연결이 차단됐고 선택 브라우저 전송 패키지가 없습니다. "
+                "선택 기능 설치: .venv\\Scripts\\python.exe -m pip install -r requirements-optional.txt"
             ) from exc
 
         if self._page is None:
@@ -140,9 +149,7 @@ class PawchiveClient:
             ) from exc
 
     def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        elapsed = time.monotonic() - self._last_request
-        if elapsed < self.min_interval:
-            time.sleep(self.min_interval - elapsed)
+        self._wait_for_request_slot()
         url = (
             path if path.startswith(("https://", "http://"))
             else self.api_base + "/" + path.lstrip("/")
@@ -158,11 +165,9 @@ class PawchiveClient:
         )
         try:
             with urlopen(request, timeout=self.timeout) as response:
-                self._last_request = time.monotonic()
                 body = response.read().decode("utf-8")
             return self._decode_json(body)
         except HTTPError as exc:
-            self._last_request = time.monotonic()
             if exc.code == 404:
                 raise PawchiveError(f"Pawchive API 경로를 찾지 못했습니다 (HTTP 404): {path}") from exc
             if exc.code == 429:
@@ -171,12 +176,10 @@ class PawchiveClient:
                 raise PawchiveError(f"Pawchive API 오류: HTTP {exc.code}") from exc
             python_error: Exception = exc
         except (URLError, TimeoutError, OSError) as exc:
-            self._last_request = time.monotonic()
             python_error = exc
 
         # Some Windows networks reset Python's TLS socket while the installed
         # browser can still load the same HTTPS endpoint. Retry without cookies.
-        self._last_request = time.monotonic()
         try:
             return self._decode_json(self._browser_get_text(url))
         except PawchiveError as browser_error:
@@ -549,9 +552,7 @@ class PawchiveClient:
             f"https://pawchive.pw/{quote(service, safe='')}/user/"
             f"{quote(creator_id, safe='')}/post/{quote(post_id, safe='')}"
         )
-        elapsed = time.monotonic() - self._last_request
-        if elapsed < self.min_interval:
-            time.sleep(self.min_interval - elapsed)
+        self._wait_for_request_slot()
         request = Request(
             url,
             headers={"Accept": "text/html,application/xhtml+xml", "User-Agent": self.user_agent},
@@ -559,10 +560,8 @@ class PawchiveClient:
         )
         try:
             with urlopen(request, timeout=self.timeout) as response:
-                self._last_request = time.monotonic()
                 return response.read().decode("utf-8", "replace")
         except HTTPError as exc:
-            self._last_request = time.monotonic()
             if exc.code == 404:
                 raise PawchiveError("Pawchive 게시물 페이지를 찾지 못했습니다 (HTTP 404).") from exc
             if exc.code == 429:
@@ -571,11 +570,9 @@ class PawchiveClient:
                 raise PawchiveError(f"Pawchive 게시물 페이지 오류: HTTP {exc.code}") from exc
             python_error: Exception = exc
         except (URLError, TimeoutError, OSError) as exc:
-            self._last_request = time.monotonic()
             python_error = exc
 
         try:
-            self._last_request = time.monotonic()
             return self._browser_get_text(url)
         except PawchiveError as browser_error:
             raise PawchiveError(

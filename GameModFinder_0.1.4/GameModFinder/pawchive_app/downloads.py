@@ -11,7 +11,6 @@ import subprocess
 import threading
 import time
 import stat
-import sys
 import tarfile
 import tempfile
 import zipfile
@@ -220,7 +219,7 @@ def _browser_transfer(
             sync_playwright,
         )
     except ImportError as exc:
-        raise DownloadError("Playwright가 없습니다. 앱 폴더에서 run.bat을 다시 실행해 주세요.") from exc
+        raise DownloadError("Playwright가 없습니다. 선택 기능 설치: .venv\\Scripts\\python.exe -m pip install -r requirements-optional.txt") from exc
 
     if session_cookie and any(ch in session_cookie for ch in "\r\n;"):
         raise DownloadError("세션 쿠키 값이 올바르지 않습니다.")
@@ -810,8 +809,8 @@ def download_mega_file(
         from Crypto.Util import Counter
     except ImportError as exc:
         raise DownloadError(
-            "MEGA 다운로드 구성 요소가 없습니다. 앱 폴더에서 run.bat을 다시 실행해 "
-            "필수 패키지를 설치해 주세요."
+            "MEGA 다운로드 구성 요소가 없습니다. 선택 기능 설치: "
+            ".venv\\Scripts\\python.exe -m pip install -r requirements-optional.txt"
         ) from exc
 
     client = Mega()
@@ -1049,7 +1048,7 @@ def safe_extract_7z(archive_path: str | Path, destination: str | Path) -> list[P
         import py7zr
     except ImportError as exc:
         raise DownloadError(
-            "7Z 압축 해제를 위한 py7zr 패키지가 없습니다. run.bat을 다시 실행해 주세요."
+            "7Z 압축 해제 패키지가 없습니다. 선택 기능 설치: .venv\\Scripts\\python.exe -m pip install -r requirements-optional.txt"
         ) from exc
 
     root_existed = root.exists()
@@ -1091,7 +1090,7 @@ def safe_extract_rar(archive_path: str | Path, destination: str | Path) -> list[
         import rarfile
     except ImportError as exc:
         raise DownloadError(
-            "RAR 압축 해제를 위한 rarfile 패키지가 없습니다. run.bat을 다시 실행해 주세요."
+            "RAR 압축 해제 패키지가 없습니다. 선택 기능 설치: .venv\\Scripts\\python.exe -m pip install -r requirements-optional.txt"
         ) from exc
 
     root_existed = root.exists()

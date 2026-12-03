@@ -94,7 +94,7 @@ def analyze_archive_for_ini(archive_path: str | Path) -> ArchiveInspection:
                 import py7zr
             except ImportError as exc:
                 raise ArchiveInspectionError(
-                    "7Z 검사를 위한 py7zr 패키지가 없습니다. run.bat으로 앱을 다시 실행해 주세요."
+                    "7Z 검사 패키지가 없습니다. 선택 기능 설치: .venv\\Scripts\\python.exe -m pip install -r requirements-optional.txt"
                 ) from exc
             with py7zr.SevenZipFile(path, mode="r") as archive:
                 names = archive.getnames()
@@ -105,7 +105,7 @@ def analyze_archive_for_ini(archive_path: str | Path) -> ArchiveInspection:
                 import rarfile
             except ImportError as exc:
                 raise ArchiveInspectionError(
-                    "RAR 검사를 위한 rarfile 패키지가 없습니다. run.bat으로 앱을 다시 실행해 주세요."
+                    "RAR 검사 패키지가 없습니다. 선택 기능 설치: .venv\\Scripts\\python.exe -m pip install -r requirements-optional.txt"
                 ) from exc
             with rarfile.RarFile(path) as archive:
                 infos = archive.infolist()

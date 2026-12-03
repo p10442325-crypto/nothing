@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget, QInputDialog, QStackedWidget, QListView, QGridLayout, QScrollArea,
 )
 
-from .api import PawchiveClient, PawchiveError
+from .api import PawchiveClient
 from .downloads import (DownloadError, download_file, download_mega_file, extract_archive_and_remove, fetch_thumbnail_bytes, resolve_thumbnail_url)
 from .models import (Attachment, Creator, Post, extract_mega_links_from_post_html, is_mega_file_url, parse_creator_url, post_matches_search_fields)
 from .creator_discovery import (

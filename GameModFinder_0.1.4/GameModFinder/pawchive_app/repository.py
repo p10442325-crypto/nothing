@@ -20,10 +20,13 @@ class LocalRepository:
         connection = sqlite3.connect(self.path, timeout=15)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 15000")
+        connection.execute("PRAGMA synchronous = NORMAL")
         return connection
 
     def _initialize(self) -> None:
         with self._connect() as db:
+            db.execute("PRAGMA journal_mode = WAL")
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS creators (
@@ -55,6 +58,8 @@ class LocalRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_posts_published
                     ON posts(published DESC, added DESC);
+                CREATE INDEX IF NOT EXISTS idx_posts_creator_published
+                    ON posts(service, creator_id, published DESC, added DESC);
                 CREATE TABLE IF NOT EXISTS downloads (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     service TEXT NOT NULL,
@@ -112,8 +117,27 @@ class LocalRepository:
             )
 
     def save_creators(self, creators: Iterable[Creator]) -> None:
-        for creator in creators:
-            self.save_creator(creator)
+        rows = [
+            (
+                creator.service, creator.creator_id, creator.name,
+                creator.indexed, creator.updated,
+                json.dumps(creator.raw, ensure_ascii=False),
+            )
+            for creator in creators
+        ]
+        if not rows:
+            return
+        with self._connect() as db:
+            db.executemany(
+                """
+                INSERT INTO creators(service, creator_id, name, indexed, updated, raw_json)
+                VALUES(?, ?, ?, ?, ?, ?)
+                ON CONFLICT(service, creator_id) DO UPDATE SET
+                    name=excluded.name, indexed=excluded.indexed,
+                    updated=excluded.updated, raw_json=excluded.raw_json
+                """,
+                rows,
+            )
 
     def follow(self, service: str, creator_id: str) -> None:
         with self._connect() as db:

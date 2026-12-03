@@ -7,10 +7,20 @@ Pawchive에서 원하는 크리에이터를 찾아 팔로우하고, 게시물을
 ## 실행 방법 (Windows)
 
 1. Python 3.10 이상을 설치합니다. https://www.python.org/downloads/windows/
-2. Google Chrome 또는 Microsoft Edge를 설치합니다. Python 연결이 Windows에서 끊기는 경우 설치된 브라우저로 다시 연결합니다.
+2. 기본 실행에는 Chrome/Edge가 필요하지 않습니다. 네트워크 대체 전송 기능을 사용할 때만 설치된 Chrome 또는 Edge가 필요합니다.
 3. ZIP 파일을 내려받아 압축 해제합니다.
 4. `GameModFinder` 폴더 안의 `run.bat`을 더블클릭합니다.
-5. 첫 실행은 가상환경과 Python 패키지를 자동으로 설치합니다.
+5. 첫 실행은 가상환경과 필수 Python 패키지만 자동으로 설치합니다.
+
+## 선택 기능 설치
+
+기본 설치는 Qt Widgets 실행에 필요한 **PySide6 Essentials**만 설치합니다. 아래 기능이 필요하면 `GameModFinder` 폴더에서 한 번 실행하세요.
+
+```bat
+.venv\Scripts\python.exe -m pip install -r requirements-optional.txt
+```
+
+선택 패키지에는 Chrome/Edge 네트워크 대체 전송(Playwright), 7Z/RAR 압축파일 검사·해제, MEGA 공개 링크 다운로드가 포함됩니다. ZIP/TAR 및 기본 Pawchive 파일 다운로드는 추가 패키지 없이 사용할 수 있습니다.
 
 ## 화면
 
@@ -50,7 +60,7 @@ Pawchive에서 원하는 크리에이터를 찾아 팔로우하고, 게시물을
 
 ## Pawchive API와 다운로드
 
-기본 API 주소는 `https://pawchive.pw/api/v1`, 원본 파일 호스트는 `https://file.pawchive.pw/data/...`, 이미지 미리보기는 `https://img.pawchive.pw/thumbnail/data/...` 입니다. API 요청에는 계정 쿠키를 보내지 않습니다. **파일과 이미지 요청에는 브라우저를 흉내 내는 User-Agent를 사용하지 않습니다.** 프로젝트 주소를 포함한 앱 식별 User-Agent, HTTP/1.1, 초당 1회 연결 제한, 파일명 `f` 파라미터를 사용해 `curl.exe`로 전송하며, Windows의 IPv6 경로 문제를 피하도록 IPv4를 먼저 시도합니다. curl TLS 연결이 계속 끊기면 설치된 Chrome 또는 Edge를 대체 TLS 전송 계층으로 사용하되, 요청 User-Agent는 계속 앱 식별자로 유지하고 HTTP/2·QUIC은 끕니다. 376바이트 반응은 서버의 자동 요청 제한으로 판별해 파일로 저장하지 않습니다. 설정한 선택적 세션 키는 파일/이미지 요청에만 사용됩니다.
+기본 API 주소는 `https://pawchive.pw/api/v1`, 원본 파일 호스트는 `https://file.pawchive.pw/data/...`, 이미지 미리보기는 `https://img.pawchive.pw/thumbnail/data/...` 입니다. API 요청에는 계정 쿠키를 보내지 않습니다. **파일과 이미지 요청에는 브라우저를 흉내 내는 User-Agent를 사용하지 않습니다.** 프로젝트 주소를 포함한 앱 식별 User-Agent, HTTP/1.1, 초당 1회 연결 제한, 파일명 `f` 파라미터를 사용해 `curl.exe`로 전송하며, Windows의 IPv6 경로 문제를 피하도록 IPv4를 먼저 시도합니다. curl TLS 연결이 계속 끊기면 선택 패키지와 Chrome/Edge가 설치된 경우 대체 TLS 전송 계층으로 사용하되, 요청 User-Agent는 앱 식별자로 유지하고 HTTP/2·QUIC은 끕니다. 376바이트 반응은 서버의 자동 요청 제한으로 판별해 파일로 저장하지 않습니다. 설정한 선택적 세션 키는 파일/이미지 요청에만 사용됩니다.
 
 참고 문서:
 - https://ktoolbox.readthedocs.io/latest/about-pawchive/
