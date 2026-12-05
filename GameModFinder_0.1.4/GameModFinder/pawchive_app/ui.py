@@ -1292,8 +1292,9 @@ class MainWindow(QMainWindow):
                                 f"{current}/{len(creators)} · {label} · {message}"
                             ),
                         )
-                        # List endpoints already contain everything needed for the
-                        # feed. Fetch post detail only when a user opens/downloads it.
+                        # Complete only newly discovered posts. The previous
+                        # implementation expanded every historical post on every sync.
+                        posts = client.complete_post_metadata(posts)
                         saved = self.database.save_posts(posts)
                         total += saved
                         self.database.update_sync_state(
@@ -1423,6 +1424,8 @@ class MainWindow(QMainWindow):
                     known_post_keys=known_keys,
                     progress=report,
                 )
+                # Fill missing details only for the newly discovered posts.
+                posts = client.complete_post_metadata(posts)
             self.database.save_posts(posts)
             self.database.update_sync_state(
                 service, creator_id, 0, datetime.now().isoformat(), ""
