@@ -350,6 +350,9 @@ class PostTextBrowser(QTextBrowser):
         self.session_cookie = value or ""
 
     def setHtml(self, text: str) -> None:
+        # Drop images queued by the previously selected post so they do not
+        # delay the images the user is looking at now.
+        self._queued.clear()
         self._image_failures.clear()
         super().setHtml(text)
 
