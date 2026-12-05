@@ -2396,6 +2396,11 @@ class MainWindow(QMainWindow):
         for browser in (self.following_browser, self.creator_browser, self.explore_browser):
             browser.set_session_cookie(self.settings.get("session_key") or None)
         self._reset_timer()
+        if self.settings.get("auto_update", True):
+            self.auto_update_timer.start()
+            QTimer.singleShot(1000, self._auto_update_check)
+        else:
+            self.auto_update_timer.stop()
         self.status.setText("설정을 저장했습니다.")
 
 
