@@ -427,15 +427,27 @@ class PawchiveClient:
         self, service: str, creator_id: str, query: str | None = None,
         max_pages: int | None = None, tag: str | None = None,
         progress: Callable[[str], None] | None = None,
+        known_post_keys: set[str] | None = None,
+        initial_max_pages: int = 5,
     ) -> list[Post]:
-        """Fetch creator pages, stopping on duplicates and a generous safety cap."""
+        """Fetch new creator posts until the previously stored timeline is reached.
+
+        A first import is deliberately bounded to the newest configured pages.
+        Later syncs walk newest-first and stop as soon as a page intersects the
+        local database, avoiding a full historical re-download.
+        Explicit max_pages keeps the ability to request a bounded or full scan.
+        """
         result: list[Post] = []
-        seen_keys: set[str] = set()
+        stored_keys = set(known_post_keys or ())
+        seen_keys = set(stored_keys)
         offset = 0
         pages = 0
-        page_limit = MAX_CREATOR_POST_PAGES if max_pages is None else max(
-            0, min(int(max_pages), MAX_CREATOR_POST_PAGES)
-        )
+        if max_pages is not None:
+            page_limit = max(0, min(int(max_pages), MAX_CREATOR_POST_PAGES))
+        elif stored_keys:
+            page_limit = MAX_CREATOR_POST_PAGES
+        else:
+            page_limit = max(1, min(int(initial_max_pages), MAX_CREATOR_POST_PAGES))
         last_raw_count = 0
 
         while pages < page_limit:
@@ -450,15 +462,18 @@ class PawchiveClient:
                 else len(page)
             )
             last_raw_count = raw_count
+            found_stored_post = any(post.key in stored_keys for post in page)
             new_posts = [post for post in page if post.key not in seen_keys]
             pages += 1
 
             if not new_posts:
                 if progress:
-                    reason = "중복 페이지 감지" if page else "더 이상 게시물이 없음"
+                    reason = "기존 게시물 경계 도달" if found_stored_post else (
+                        "중복 페이지 감지" if page else "더 이상 게시물이 없음"
+                    )
                     progress(
-                        f"게시물 로드 종료 · {reason} · "
-                        f"{len(result):,}개 확보 · {pages}페이지 확인"
+                        f"게시물 동기화 종료 · {reason} · "
+                        f"신규 {len(result):,}개 · {pages}페이지 확인"
                     )
                 break
 
@@ -466,10 +481,18 @@ class PawchiveClient:
             seen_keys.update(post.key for post in new_posts)
             if progress:
                 progress(
-                    f"게시물 목록 읽는 중 · {len(result):,}개 확보 · "
+                    f"최신 게시물 확인 중 · 신규 {len(result):,}개 · "
                     f"{pages}/{page_limit}페이지 · offset {offset}"
                 )
 
+            # Include any new records on the boundary page, then stop. Older
+            # records are already in the local database from a previous sync.
+            if found_stored_post:
+                if progress:
+                    progress(
+                        f"기존 게시물 경계 도달 · 신규 {len(result):,}개 반영"
+                    )
+                break
             if raw_count < 50:
                 break
             offset += 50
@@ -477,13 +500,13 @@ class PawchiveClient:
             if progress:
                 progress(
                     f"안전 페이지 한도({page_limit}) 도달 · "
-                    f"{len(result):,}개 게시물 확보"
+                    f"신규 {len(result):,}개 확인"
                 )
 
         if pages >= page_limit and page_limit > 0 and last_raw_count >= 50 and progress:
             progress(
                 f"안전 페이지 한도({page_limit}) 도달 · "
-                f"{len(result):,}개 게시물 확보"
+                f"신규 {len(result):,}개 확인"
             )
         return result
 
