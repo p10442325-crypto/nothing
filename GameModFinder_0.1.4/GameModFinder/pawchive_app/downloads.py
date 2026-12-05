@@ -35,6 +35,8 @@ _THUMB_CACHE_LIMIT = 48 * 1024 * 1024
 # Disk thumbnails are disposable: keep a small recent cache and refetch older items.
 _THUMB_DISK_CACHE_LIMIT = 32 * 1024 * 1024
 _THUMB_DISK_CACHE_MAX_AGE_SECONDS = 14 * 24 * 60 * 60
+_THUMB_DISK_CACHE_MAINTENANCE_INTERVAL_SECONDS = 6 * 60 * 60
+_THUMB_DISK_CACHE_LAST_MAINTENANCE = 0.0
 _THUMB_DISK_CACHE_LOCK = threading.Lock()
 _THUMB_INFLIGHT: dict[str, Future[bytes]] = {}
 
@@ -514,8 +516,10 @@ def _remember_thumbnail(cache_key: str, payload: bytes) -> None:
 
 def _trim_thumbnail_disk_cache(directory: Path) -> None:
     """Expire old thumbnails and keep the on-disk cache within its small size budget."""
+    global _THUMB_DISK_CACHE_LAST_MAINTENANCE
     try:
         with _THUMB_DISK_CACHE_LOCK:
+            _THUMB_DISK_CACHE_LAST_MAINTENANCE = time.monotonic()
             now = time.time()
             files: list[tuple[float, Path, int]] = []
             total = 0
@@ -552,6 +556,17 @@ def _trim_thumbnail_disk_cache(directory: Path) -> None:
         pass
 
 
+def _maybe_trim_thumbnail_disk_cache(directory: Path) -> None:
+    """Run age/size maintenance at most once every six hours, including on cache hits."""
+    global _THUMB_DISK_CACHE_LAST_MAINTENANCE
+    now = time.monotonic()
+    with _THUMB_DISK_CACHE_LOCK:
+        if now - _THUMB_DISK_CACHE_LAST_MAINTENANCE < _THUMB_DISK_CACHE_MAINTENANCE_INTERVAL_SECONDS:
+            return
+        _THUMB_DISK_CACHE_LAST_MAINTENANCE = now
+    _trim_thumbnail_disk_cache(directory)
+
+
 def fetch_thumbnail_bytes(
     url: str, timeout: int = 30, session_cookie: str | None = None,
 ) -> bytes:
@@ -582,6 +597,7 @@ def fetch_thumbnail_bytes(
 
     try:
         disk_path = _thumbnail_cache_path(cache_key)
+        _maybe_trim_thumbnail_disk_cache(disk_path.parent.parent)
         payload = b""
         try:
             if disk_path.is_file():
