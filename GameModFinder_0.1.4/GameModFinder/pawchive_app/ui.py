@@ -927,9 +927,13 @@ class MainWindow(QMainWindow):
         creator_top.addStretch()
         self.creator_refresh = QPushButton("선택 크리에이터 최신 동기화")
         self.creator_refresh.clicked.connect(self.refresh_selected_creator)
+        self.creator_load_older = QPushButton("이전 게시물 50개 가져오기")
+        self.creator_load_older.clicked.connect(self.load_older_creator_posts)
         self.creator_unfollow = QPushButton("언팔로우")
         self.creator_unfollow.clicked.connect(self.unfollow_selected_creator)
-        creator_top.addWidget(self.creator_refresh); creator_top.addWidget(self.creator_unfollow)
+        creator_top.addWidget(self.creator_refresh)
+        creator_top.addWidget(self.creator_load_older)
+        creator_top.addWidget(self.creator_unfollow)
         creators_layout.addLayout(creator_top)
         creator_tag_row = QHBoxLayout()
         creator_tag_row.addWidget(QLabel("이 크리에이터의 태그"))
@@ -1440,6 +1444,50 @@ class MainWindow(QMainWindow):
             self.status.setText(f"최신 동기화 완료 · 신규 게시물 {len(posts)}개")
 
         self._run_progress_task("선택한 크리에이터 최신 게시물 동기화 중…", task, done)
+
+    def load_older_creator_posts(self) -> None:
+        item = self.creator_list.currentItem()
+        if not item:
+            QMessageBox.information(self, "크리에이터 선택", "먼저 크리에이터를 선택하세요.")
+            return
+        service, creator_id = item.data(Qt.UserRole)
+        stored_rows = self.database.posts_for_creator(service, creator_id)
+        next_offset = (len(stored_rows) // 50) * 50
+        if next_offset < 50:
+            QMessageBox.information(
+                self,
+                "이전 게시물",
+                "먼저 최신 게시물을 동기화해 주세요. 첫 동기화는 최근 게시물부터 저장합니다.",
+            )
+            return
+        known_keys = self.database.post_keys_for_creator(service, creator_id)
+
+        def task(report):
+            with self._client() as client:
+                page = client.creator_posts(
+                    service,
+                    creator_id,
+                    offset=next_offset,
+                    known_post_keys=known_keys,
+                )
+                page = client.complete_post_metadata(page)
+            saved = self.database.save_posts(page)
+            return saved
+
+        def done(saved):
+            rows = self.database.posts_for_creator(service, creator_id)
+            self.creator_browser.set_posts([self._post_from_row(row) for row in rows])
+            self._load_following_local()
+            if saved:
+                self.status.setText(f"이전 게시물 {saved}개를 추가했습니다.")
+            else:
+                self.status.setText("더 가져올 이전 게시물이 없습니다.")
+
+        self._run_progress_task(
+            "이전 게시물 50개 가져오는 중…",
+            task,
+            done,
+        )
 
     def unfollow_selected_creator(self) -> None:
         item = self.creator_list.currentItem()
