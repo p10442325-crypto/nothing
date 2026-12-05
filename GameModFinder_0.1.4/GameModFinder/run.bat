@@ -13,7 +13,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo [2/3] Installing Pawchive Mod Finder requirements...
-".venv\Scripts\python.exe" -m pip install -r requirements.txt --disable-pip-version-check
+".venv\Scripts\python.exe" -m pip install -r requirements.txt --disable-pip-version-check --no-cache-dir
 if errorlevel 1 goto setup_error
 
 echo [3/3] Starting Pawchive Mod Finder...
