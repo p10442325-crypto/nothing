@@ -199,6 +199,18 @@ class LocalRepository:
                 count += 1
         return count
 
+    def post_keys_for_creator(self, service: str, creator_id: str) -> set[str]:
+        """Return locally stored post identities for incremental creator sync."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT post_id FROM posts WHERE service=? AND creator_id=?",
+                (service, creator_id),
+            ).fetchall()
+        return {
+            f"{service}:{creator_id}:{row['post_id']}"
+            for row in rows
+        }
+
     def posts_for_creator(
         self, service: str, creator_id: str, limit: int | None = None, offset: int = 0
     ) -> list[dict]:

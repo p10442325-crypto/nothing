@@ -925,11 +925,15 @@ class MainWindow(QMainWindow):
         creator_top = QHBoxLayout()
         creator_top.addWidget(QLabel("내가 팔로우한 크리에이터"))
         creator_top.addStretch()
-        self.creator_refresh = QPushButton("선택 크리에이터 게시물 새로고침")
+        self.creator_refresh = QPushButton("선택 크리에이터 최신 동기화")
         self.creator_refresh.clicked.connect(self.refresh_selected_creator)
+        self.creator_load_older = QPushButton("이전 게시물 50개 가져오기")
+        self.creator_load_older.clicked.connect(self.load_older_creator_posts)
         self.creator_unfollow = QPushButton("언팔로우")
         self.creator_unfollow.clicked.connect(self.unfollow_selected_creator)
-        creator_top.addWidget(self.creator_refresh); creator_top.addWidget(self.creator_unfollow)
+        creator_top.addWidget(self.creator_refresh)
+        creator_top.addWidget(self.creator_load_older)
+        creator_top.addWidget(self.creator_unfollow)
         creators_layout.addLayout(creator_top)
         creator_tag_row = QHBoxLayout()
         creator_tag_row.addWidget(QLabel("이 크리에이터의 태그"))
@@ -1272,31 +1276,58 @@ class MainWindow(QMainWindow):
             self.status.setText("팔로우한 크리에이터가 없습니다.")
             self._load_following_local()
             return
+        if any(worker.isRunning() for worker in self.workers):
+            self.status.setText("다른 작업이 끝난 뒤 동기화할 수 있습니다.")
+            return
 
-        def task():
+        def task(report):
             total, failed = 0, []
             with self._client() as client:
-                for creator in creators:
+                for index, creator in enumerate(creators, start=1):
                     service, creator_id = creator["service"], creator["creator_id"]
+                    name = creator.get("name") or creator_id
                     try:
-                        posts = client.all_creator_posts(service, creator_id)
+                        known_keys = self.database.post_keys_for_creator(service, creator_id)
+                        posts = client.all_creator_posts(
+                            service,
+                            creator_id,
+                            known_post_keys=known_keys,
+                            progress=lambda message, current=index, label=name: report(
+                                f"{current}/{len(creators)} · {label} · {message}"
+                            ),
+                        )
+                        # Complete only newly discovered posts. The previous
+                        # implementation expanded every historical post on every sync.
                         posts = client.complete_post_metadata(posts)
-                        total += self.database.save_posts(posts)
-                        self.database.update_sync_state(service, creator_id, len(posts), datetime.now().isoformat(), "")
+                        saved = self.database.save_posts(posts)
+                        total += saved
+                        self.database.update_sync_state(
+                            service, creator_id, 0, datetime.now().isoformat(), ""
+                        )
+                        report(
+                            f"팔로잉 동기화 {index}/{len(creators)} · {name} · "
+                            f"새 게시물 {saved}개"
+                        )
                     except Exception as exc:
-                        failed.append(f"{creator.get('name') or creator_id}: {exc}")
+                        failed.append(f"{name}: {exc}")
                         self.database.update_sync_state(service, creator_id, 0, "", str(exc))
-            return total, failed
+                        report(
+                            f"팔로잉 동기화 {index}/{len(creators)} · "
+                            f"{name} 실패"
+                        )
+            return total, failed, len(creators)
 
         def done(result):
-            total, failed = result
+            total, failed, checked = result
             self._load_following_local()
             self._load_creators()
-            self.status.setText(f"동기화 완료 · 게시물 {total}개 확인")
+            self.status.setText(
+                f"동기화 완료 · 크리에이터 {checked}명 확인 · 신규 게시물 {total}개"
+            )
             if failed:
                 QMessageBox.warning(self, "일부 동기화 실패", "\n".join(failed[:8]))
 
-        self._run_task("팔로잉 게시물 동기화 중…", task, done)
+        self._run_progress_task("팔로잉 최신 게시물 동기화 중…", task, done)
 
     def _creator_selected(self, row: int) -> None:
         item = self.creator_list.item(row)
@@ -1389,25 +1420,74 @@ class MainWindow(QMainWindow):
         service, creator_id = item.data(Qt.UserRole)
 
         def task(report):
+            known_keys = self.database.post_keys_for_creator(service, creator_id)
             with self._client() as client:
-                # Load the list first. Resolving detail metadata for thousands
-                # of partial posts here can turn a normal refresh into a very
-                # long sequence of per-post network requests.
                 posts = client.all_creator_posts(
-                    service, creator_id, progress=report
+                    service,
+                    creator_id,
+                    known_post_keys=known_keys,
+                    progress=report,
                 )
+                # Fill missing details only for the newly discovered posts.
+                posts = client.complete_post_metadata(posts)
             self.database.save_posts(posts)
-            self.database.update_sync_state(service, creator_id, len(posts), datetime.now().isoformat(), "")
-            report(f"게시물 {len(posts):,}개 저장 완료")
+            self.database.update_sync_state(
+                service, creator_id, 0, datetime.now().isoformat(), ""
+            )
+            report(f"신규 게시물 {len(posts):,}개 저장 완료")
             return posts
 
         def done(posts):
             rows = self.database.posts_for_creator(service, creator_id)
             self.creator_browser.set_posts([self._post_from_row(row) for row in rows])
             self._load_following_local()
-            self.status.setText(f"{len(posts)}개 게시물을 가져왔습니다.")
+            self.status.setText(f"최신 동기화 완료 · 신규 게시물 {len(posts)}개")
 
-        self._run_progress_task("크리에이터 게시물 가져오는 중…", task, done)
+        self._run_progress_task("선택한 크리에이터 최신 게시물 동기화 중…", task, done)
+
+    def load_older_creator_posts(self) -> None:
+        item = self.creator_list.currentItem()
+        if not item:
+            QMessageBox.information(self, "크리에이터 선택", "먼저 크리에이터를 선택하세요.")
+            return
+        service, creator_id = item.data(Qt.UserRole)
+        stored_rows = self.database.posts_for_creator(service, creator_id)
+        next_offset = (len(stored_rows) // 50) * 50
+        if next_offset < 50:
+            QMessageBox.information(
+                self,
+                "이전 게시물",
+                "먼저 최신 게시물을 동기화해 주세요. 첫 동기화는 최근 게시물부터 저장합니다.",
+            )
+            return
+        known_keys = self.database.post_keys_for_creator(service, creator_id)
+
+        def task(report):
+            with self._client() as client:
+                page = client.creator_posts(
+                    service,
+                    creator_id,
+                    offset=next_offset,
+                    known_post_keys=known_keys,
+                )
+                page = client.complete_post_metadata(page)
+            saved = self.database.save_posts(page)
+            return saved
+
+        def done(saved):
+            rows = self.database.posts_for_creator(service, creator_id)
+            self.creator_browser.set_posts([self._post_from_row(row) for row in rows])
+            self._load_following_local()
+            if saved:
+                self.status.setText(f"이전 게시물 {saved}개를 추가했습니다.")
+            else:
+                self.status.setText("더 가져올 이전 게시물이 없습니다.")
+
+        self._run_progress_task(
+            "이전 게시물 50개 가져오는 중…",
+            task,
+            done,
+        )
 
     def unfollow_selected_creator(self) -> None:
         item = self.creator_list.currentItem()
