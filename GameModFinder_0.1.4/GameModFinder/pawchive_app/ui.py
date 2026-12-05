@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QUrl, QSize
-from PySide6.QtGui import QDesktopServices, QPixmap, QIcon
+from PySide6.QtGui import QDesktopServices, QPixmap, QIcon, QPixmapCache
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
@@ -115,7 +116,7 @@ class PostBrowser(QWidget):
         ".tgz", ".tbz2", ".txz", ".tar.gz", ".tar.bz2", ".tar.xz",
     }
     IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif"}
-    MAX_THUMBNAIL_WORKERS = 4
+    MAX_THUMBNAIL_WORKERS = 5
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -551,6 +552,12 @@ class PostBrowser(QWidget):
         for index in range(self.items.count()):
             self.items.item(index).setSizeHint(QSize(cell_width, cell_height))
 
+    def _thumbnail_pixmap_cache_key(self, url: str) -> str:
+        # Keep session-specific thumbnails isolated without storing the session key.
+        raw = f"{url}\\0{self.session_cookie}\\0{self._card_icon_width}x{self._card_icon_height}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return "pawchive-card-" + digest
+
     def _queue_visible_thumbnails(self, expected_generation: int | None = None) -> None:
         generation = self._thumbnail_generation if expected_generation is None else expected_generation
         if generation != self._thumbnail_generation or not self.posts:
@@ -563,7 +570,17 @@ class PostBrowser(QWidget):
             if item.isHidden():
                 continue
             url = item.data(Qt.UserRole + 1)
-            if not url or url in self._thumbnail_pending or url in self._thumbnail_loaded or url in self._thumbnail_failed_urls:
+            if not url:
+                continue
+            cache_key = self._thumbnail_pixmap_cache_key(url)
+            cached_pixmap = QPixmapCache.find(cache_key)
+            if cached_pixmap is not None and not cached_pixmap.isNull():
+                icon = QIcon(cached_pixmap)
+                for cached_item in self._thumbnail_items.get(url, []):
+                    cached_item.setIcon(icon)
+                self._thumbnail_loaded.add(url)
+                continue
+            if url in self._thumbnail_pending or url in self._thumbnail_loaded or url in self._thumbnail_failed_urls:
                 continue
             rect = self.items.visualItemRect(item)
             if rect.isValid() and buffer.intersects(rect):
@@ -577,7 +594,17 @@ class PostBrowser(QWidget):
                 if item.isHidden():
                     continue
                 url = item.data(Qt.UserRole + 1)
-                if url and url not in self._thumbnail_pending and url not in self._thumbnail_loaded and url not in self._thumbnail_failed_urls:
+                if not url:
+                    continue
+                cache_key = self._thumbnail_pixmap_cache_key(url)
+                cached_pixmap = QPixmapCache.find(cache_key)
+                if cached_pixmap is not None and not cached_pixmap.isNull():
+                    icon = QIcon(cached_pixmap)
+                    for cached_item in self._thumbnail_items.get(url, []):
+                        cached_item.setIcon(icon)
+                    self._thumbnail_loaded.add(url)
+                    continue
+                if url not in self._thumbnail_pending and url not in self._thumbnail_loaded and url not in self._thumbnail_failed_urls:
                     self._thumbnail_pending.add(url)
                     self._thumbnail_queue.append((url, generation))
         self._pump_thumbnail_queue()
@@ -623,7 +650,9 @@ class PostBrowser(QWidget):
         )
         left = max(0, (scaled.width() - width) // 2)
         top = max(0, (scaled.height() - height) // 2)
-        icon = QIcon(scaled.copy(left, top, width, height))
+        cropped = scaled.copy(left, top, width, height)
+        QPixmapCache.insert(self._thumbnail_pixmap_cache_key(url), cropped)
+        icon = QIcon(cropped)
         for item in self._thumbnail_items.get(url, []):
             item.setIcon(icon)
         self._thumbnail_loaded.add(url)
@@ -2407,6 +2436,8 @@ class MainWindow(QMainWindow):
 def run_app() -> int:
     app = QApplication([])
     app.setApplicationName("Pawchive Mod Finder")
+    # Cache decoded, display-sized card thumbnails across tab/feed navigation.
+    QPixmapCache.setCacheLimit(64 * 1024)
     app.setStyleSheet(APP_STYLE)
     window = MainWindow()
     window.show()
