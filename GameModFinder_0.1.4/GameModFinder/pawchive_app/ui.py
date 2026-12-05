@@ -2387,7 +2387,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "자동 업데이트 적용 실패",
-                    f"현재 버전으로 종료합니다. 다음 실행 때 다시 시도할 수 있습니다.\\n{exc}",
+                    f"현재 버전으로 종료합니다. 다음 실행 때 다시 시도할 수 있습니다.\n{exc}",
                 )
         event.accept()
 
