@@ -1426,3 +1426,78 @@ class ModCreatorEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(len(evidence), 1)
         self.assertIn("Character.ini", evidence[0]["ini_files_json"])
+
+class IncrementalSyncTests(unittest.TestCase):
+    @staticmethod
+    def _post(post_id: str) -> Post:
+        return Post.from_api({
+            "id": post_id,
+            "service": "fanbox",
+            "user": "creator-1",
+            "title": f"Post {post_id}",
+        })
+
+    def test_incremental_sync_stops_after_stored_post_boundary(self):
+        client = PawchiveClient()
+        first_page = [self._post("new-1"), self._post("new-2")]
+        boundary_page = [
+            self._post("new-3"),
+            self._post("known-1"),
+            self._post("older-1"),
+        ]
+
+        def fake_page(_service, _creator_id, offset=0, **_kwargs):
+            if offset == 0:
+                client.last_creator_raw_count = 50
+                return first_page
+            if offset == 50:
+                client.last_creator_raw_count = 50
+                return boundary_page
+            self.fail(f"Unexpected page offset: {offset}")
+
+        with patch.object(client, "creator_posts", side_effect=fake_page) as fetch:
+            posts = client.all_creator_posts(
+                "fanbox",
+                "creator-1",
+                known_post_keys={"fanbox:creator-1:known-1"},
+            )
+
+        self.assertEqual(
+            [post.post_id for post in posts],
+            ["new-1", "new-2", "new-3", "older-1"],
+        )
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_first_sync_is_bounded_to_configured_recent_pages(self):
+        client = PawchiveClient()
+
+        def fake_page(_service, _creator_id, offset=0, **_kwargs):
+            client.last_creator_raw_count = 50
+            page_number = offset // 50
+            return [self._post(f"post-{page_number}-{index}") for index in range(50)]
+
+        with patch.object(client, "creator_posts", side_effect=fake_page) as fetch:
+            posts = client.all_creator_posts(
+                "fanbox",
+                "creator-1",
+                initial_max_pages=2,
+            )
+
+        self.assertEqual(len(posts), 100)
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_repository_returns_post_keys_for_incremental_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repository = LocalRepository(Path(tmp) / "sync.sqlite3")
+            repository.save_posts([
+                self._post("one"),
+                self._post("two"),
+            ])
+
+            keys = repository.post_keys_for_creator("fanbox", "creator-1")
+
+        self.assertEqual(keys, {
+            "fanbox:creator-1:one",
+            "fanbox:creator-1:two",
+        })
+
