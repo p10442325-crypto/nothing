@@ -779,6 +779,20 @@ class SettingsPage(QWidget):
         self.update_status.setObjectName("Subtle")
         self.update_status.setWordWrap(True)
         update_layout.addWidget(self.update_status)
+        self.auto_update_checkbox = QCheckBox("자동 업데이트 확인 및 다운로드")
+        self.auto_update_checkbox.setChecked(bool(settings.get("auto_update", True)))
+        self.auto_update_checkbox.setToolTip(
+            "새 버전을 백그라운드에서 확인하고 미리 내려받습니다. "
+            "현재 작업을 중단하지 않으며 앱을 정상 종료할 때 자동 적용 후 다시 실행합니다."
+        )
+        update_layout.addWidget(self.auto_update_checkbox)
+        update_hint = QLabel(
+            "새 버전은 백그라운드에서 준비되며, 앱을 닫을 때 자동으로 적용하고 다시 실행합니다. "
+            "진행 중인 다운로드나 동기화는 강제로 중단하지 않습니다."
+        )
+        update_hint.setObjectName("Subtle")
+        update_hint.setWordWrap(True)
+        update_layout.addWidget(update_hint)
         update_buttons = QHBoxLayout()
         self.check_updates_button = QPushButton("업데이트 확인")
         self.check_updates_button.clicked.connect(
@@ -839,6 +853,7 @@ class SettingsPage(QWidget):
         self.settings["download_dir"] = self.common_path.text().strip()
         self.settings["sync_minutes"] = self.sync_interval.value()
         self.settings["session_key"] = self.session_key.text().strip()
+        self.settings["auto_update"] = self.auto_update_checkbox.isChecked()
         save_settings(self.settings)
         self.changed.emit()
         QMessageBox.information(self, "저장 완료", "설정을 저장했습니다.")
@@ -859,6 +874,7 @@ class MainWindow(QMainWindow):
         self._creator_tag_workers: set[TaskThread] = set()
         self._available_update: UpdateCheck | None = None
         self._prepared_update: UpdatePackage | None = None
+        self._auto_update_busy = False
         self.update_manager = UpdateManager(
             data_dir(),
             Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or Path.home())
@@ -880,9 +896,15 @@ class MainWindow(QMainWindow):
         self._load_creators()
         self._load_following_local()
         self._refresh_mod_candidates()
-        # Do not launch a full roster sync shortly after startup. It can keep
-        # every manual action locked while thousands of posts are paged in.
-        # The configured interval timer performs the first automatic sync.
+
+        # Check on startup and periodically while the app is open. Updates are
+        # staged in the background and only installed on a normal app exit.
+        self.auto_update_timer = QTimer(self)
+        self.auto_update_timer.setInterval(6 * 60 * 60 * 1000)
+        self.auto_update_timer.timeout.connect(self._auto_update_check)
+        if self.settings.get("auto_update", True):
+            self.auto_update_timer.start()
+            QTimer.singleShot(15000, self._auto_update_check)
 
     def _build_ui(self) -> None:
         central = QWidget(); self.setCentralWidget(central)
@@ -2155,6 +2177,63 @@ class MainWindow(QMainWindow):
         if answer == QMessageBox.Yes:
             self._force_stop_active_app_tasks()
 
+    def _auto_update_check(self) -> None:
+        """Check and stage updates quietly without interrupting user activity."""
+        if not self.settings.get("auto_update", True):
+            return
+        if self._auto_update_busy or self._prepared_update is not None:
+            return
+        if self._has_active_app_tasks():
+            # Retry after the current sync/download/preview work has had time to finish.
+            QTimer.singleShot(5 * 60 * 1000, self._auto_update_check)
+            return
+
+        self._auto_update_busy = True
+        page = self.settings_page
+        page.update_status.setText("자동 업데이트 확인 중…")
+
+        def task():
+            check = self.update_manager.check()
+            package = (
+                self.update_manager.prepare(check.latest_commit)
+                if check.available else None
+            )
+            return check, package
+
+        def done(result) -> None:
+            self._auto_update_busy = False
+            check, package = result
+            self._available_update = check
+            if package is None:
+                page.update_status.setText(
+                    f"자동 확인 완료 · 최신 버전 사용 중 ({check.latest_commit[:10]})"
+                )
+                return
+
+            self._prepared_update = package
+            page.update_status.setText(
+                "새 버전을 자동으로 내려받아 준비했습니다. "
+                "현재 작업에는 영향을 주지 않으며, 앱을 닫으면 자동 적용 후 다시 실행합니다.\n"
+                f"대상 버전: {package.commit[:10]}"
+            )
+            page.apply_update_button.setText("지금 업데이트 적용")
+            page.apply_update_button.setEnabled(True)
+            page.apply_update_button.show()
+
+        def failed(message: str) -> None:
+            self._auto_update_busy = False
+            page.update_status.setText(
+                "자동 업데이트를 확인하지 못했습니다. 다음 확인 주기에 다시 시도합니다. "
+                + message
+            )
+
+        self._run_task(
+            "백그라운드 업데이트 확인 중…",
+            task,
+            done,
+            failed,
+        )
+
     def check_for_updates(self) -> None:
         if self._has_active_app_tasks():
             active_count = len(self._active_app_workers())
@@ -2290,11 +2369,38 @@ class MainWindow(QMainWindow):
         )
         QApplication.quit()
 
+    def closeEvent(self, event) -> None:
+        """Apply a staged automatic update on a clean, normal app exit."""
+        package = self._prepared_update
+        if (
+            package is not None
+            and self.settings.get("auto_update", True)
+            and not self._has_active_app_tasks()
+        ):
+            try:
+                app_root = Path(__file__).resolve().parent.parent
+                self.update_manager.launch_after_exit(package, app_root, os.getpid())
+                self.settings_page.update_status.setText(
+                    "업데이트를 적용하고 새 버전으로 다시 실행합니다."
+                )
+            except UpdateError as exc:
+                QMessageBox.warning(
+                    self,
+                    "자동 업데이트 적용 실패",
+                    f"현재 버전으로 종료합니다. 다음 실행 때 다시 시도할 수 있습니다.\n{exc}",
+                )
+        event.accept()
+
     def _settings_changed(self) -> None:
         self.settings = self.settings_page.settings
         for browser in (self.following_browser, self.creator_browser, self.explore_browser):
             browser.set_session_cookie(self.settings.get("session_key") or None)
         self._reset_timer()
+        if self.settings.get("auto_update", True):
+            self.auto_update_timer.start()
+            QTimer.singleShot(1000, self._auto_update_check)
+        else:
+            self.auto_update_timer.stop()
         self.status.setText("설정을 저장했습니다.")
 
 
