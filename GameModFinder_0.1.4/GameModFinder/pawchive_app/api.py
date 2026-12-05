@@ -338,6 +338,7 @@ class PawchiveClient:
         self, service: str, creator_id: str, offset: int = 0,
         query: str | None = None, tag: str | None = None,
         known_post_keys: set[str] | None = None,
+        stop_on_known: bool = False,
     ) -> tuple[list[Post], int]:
         if offset < 0 or offset % 50:
             raise ValueError("Pawchive offset은 0 이상의 50 단위여야 합니다.")
@@ -387,6 +388,10 @@ class PawchiveClient:
             has_new_posts = any(post.key not in known for post in parsed)
             if offset > 0 and known and not has_new_posts:
                 repeated_fallback = (parsed, raw_count, parse_failures)
+                if stop_on_known:
+                    self.last_creator_raw_count = raw_count
+                    self.last_creator_parse_failures = parse_failures
+                    return parsed, raw_count
                 errors.append(f"{url}: 이전 페이지와 동일한 게시물 묶음이 반환됐습니다.")
                 continue
 
@@ -416,10 +421,11 @@ class PawchiveClient:
 
     def creator_posts(self, service: str, creator_id: str, offset: int = 0,
                       query: str | None = None, tag: str | None = None,
-                      known_post_keys: set[str] | None = None) -> list[Post]:
+                      known_post_keys: set[str] | None = None,
+                      stop_on_known: bool = False) -> list[Post]:
         posts, _raw_count = self._fetch_creator_posts_page(
             service, creator_id, offset=offset, query=query, tag=tag,
-            known_post_keys=known_post_keys,
+            known_post_keys=known_post_keys, stop_on_known=stop_on_known,
         )
         return posts
 
@@ -455,6 +461,7 @@ class PawchiveClient:
             page = self.creator_posts(
                 service, creator_id, offset=offset, query=query, tag=tag,
                 known_post_keys=seen_keys,
+                stop_on_known=bool(stored_keys),
             )
             raw_count = (
                 self.last_creator_raw_count
