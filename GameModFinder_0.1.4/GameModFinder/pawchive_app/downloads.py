@@ -32,7 +32,12 @@ _THUMB_CACHE_LOCK = threading.Lock()
 _THUMB_CACHE: OrderedDict[str, bytes] = OrderedDict()
 _THUMB_CACHE_SIZE = 0
 _THUMB_CACHE_LIMIT = 48 * 1024 * 1024
-_THUMB_DISK_CACHE_LIMIT = 256 * 1024 * 1024
+# Disk thumbnails are disposable: keep a small recent cache and refetch older items.
+_THUMB_DISK_CACHE_LIMIT = 32 * 1024 * 1024
+_THUMB_DISK_CACHE_MAX_AGE_SECONDS = 14 * 24 * 60 * 60
+_THUMB_DISK_CACHE_MAINTENANCE_INTERVAL_SECONDS = 6 * 60 * 60
+_THUMB_DISK_CACHE_LAST_MAINTENANCE: float | None = None
+_THUMB_DISK_CACHE_LOCK = threading.Lock()
 _THUMB_INFLIGHT: dict[str, Future[bytes]] = {}
 
 
@@ -510,22 +515,60 @@ def _remember_thumbnail(cache_key: str, payload: bytes) -> None:
 
 
 def _trim_thumbnail_disk_cache(directory: Path) -> None:
+    """Expire old thumbnails and keep the on-disk cache within its small size budget."""
+    global _THUMB_DISK_CACHE_LAST_MAINTENANCE
     try:
-        files = list(directory.glob("*/*.bin"))
-        total = sum(item.stat().st_size for item in files if item.is_file())
-        if total <= _THUMB_DISK_CACHE_LIMIT:
-            return
-        for item in sorted(files, key=lambda value: value.stat().st_mtime):
-            try:
-                size = item.stat().st_size
-                item.unlink(missing_ok=True)
-                total -= size
+        with _THUMB_DISK_CACHE_LOCK:
+            _THUMB_DISK_CACHE_LAST_MAINTENANCE = time.monotonic()
+            now = time.time()
+            files: list[tuple[float, Path, int]] = []
+            total = 0
+            for item in directory.glob("*/*.bin"):
+                try:
+                    info = item.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if now - info.st_mtime > _THUMB_DISK_CACHE_MAX_AGE_SECONDS:
+                    try:
+                        item.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+                size = max(0, int(info.st_size))
+                total += size
+                files.append((info.st_mtime, item, size))
+
+            if total <= _THUMB_DISK_CACHE_LIMIT:
+                return
+
+            # Oldest cache entries are discarded first; they can always be fetched again.
+            for _modified, item, size in sorted(files, key=lambda entry: entry[0]):
+                try:
+                    item.unlink(missing_ok=True)
+                    total -= size
+                except OSError:
+                    continue
                 if total <= _THUMB_DISK_CACHE_LIMIT:
                     break
-            except OSError:
-                continue
     except OSError:
         pass
+
+
+def _maybe_trim_thumbnail_disk_cache(directory: Path) -> None:
+    """Run age/size maintenance at most once every six hours, including on cache hits."""
+    global _THUMB_DISK_CACHE_LAST_MAINTENANCE
+    now = time.monotonic()
+    with _THUMB_DISK_CACHE_LOCK:
+        last = _THUMB_DISK_CACHE_LAST_MAINTENANCE
+        if (
+            last is not None
+            and now - last < _THUMB_DISK_CACHE_MAINTENANCE_INTERVAL_SECONDS
+        ):
+            return
+        _THUMB_DISK_CACHE_LAST_MAINTENANCE = now
+    _trim_thumbnail_disk_cache(directory)
 
 
 def fetch_thumbnail_bytes(
@@ -558,12 +601,18 @@ def fetch_thumbnail_bytes(
 
     try:
         disk_path = _thumbnail_cache_path(cache_key)
+        _maybe_trim_thumbnail_disk_cache(disk_path.parent.parent)
         payload = b""
         try:
             if disk_path.is_file():
                 size = disk_path.stat().st_size
                 if 0 < size <= 16 * 1024 * 1024:
                     payload = disk_path.read_bytes()
+                    if payload:
+                        try:
+                            disk_path.touch()
+                        except OSError:
+                            pass
                 else:
                     disk_path.unlink(missing_ok=True)
         except OSError:
