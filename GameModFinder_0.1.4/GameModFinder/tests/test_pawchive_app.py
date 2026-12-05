@@ -958,6 +958,47 @@ class DownloadSafetyTests(unittest.TestCase):
             with patch("pawchive_app.downloads._curl_transfer", side_effect=AssertionError("disk cache should be used")):
                 self.assertEqual(fetch_thumbnail_bytes(url), b"cached-thumbnail")
 
+    def test_thumbnail_disk_cache_removes_expired_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bucket = root / "ab"
+            bucket.mkdir()
+            expired = bucket / "expired.bin"
+            recent = bucket / "recent.bin"
+            expired.write_bytes(b"old")
+            recent.write_bytes(b"new")
+            now = time.time()
+            os.utime(expired, (now - 120, now - 120))
+            os.utime(recent, (now - 30, now - 30))
+
+            with patch.object(downloads, "_THUMB_DISK_CACHE_MAX_AGE_SECONDS", 60):
+                downloads._trim_thumbnail_disk_cache(root)
+
+            self.assertFalse(expired.exists())
+            self.assertTrue(recent.exists())
+
+    def test_thumbnail_disk_cache_discards_oldest_until_under_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bucket = root / "ab"
+            bucket.mkdir()
+            entries = [bucket / f"{index}.bin" for index in range(3)]
+            now = time.time()
+            for index, path in enumerate(entries):
+                path.write_bytes(b"x" * 6)
+                modified = now - (30 - index * 10)
+                os.utime(path, (modified, modified))
+
+            with (
+                patch.object(downloads, "_THUMB_DISK_CACHE_LIMIT", 10),
+                patch.object(downloads, "_THUMB_DISK_CACHE_MAX_AGE_SECONDS", 10**9),
+            ):
+                downloads._trim_thumbnail_disk_cache(root)
+
+            self.assertFalse(entries[0].exists())
+            self.assertFalse(entries[1].exists())
+            self.assertTrue(entries[2].exists())
+
     def test_simultaneous_thumbnail_requests_share_one_transfer(self):
         url = "https://img.pawchive.pw/thumbnail/data/test/shared-thumbnail-v3.jpg?f=shared-thumbnail-v3.jpg"
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
